@@ -2,17 +2,13 @@
 # DLCVCAM RK3576 内核自动编译脚本
 # - 自动判断初次配置 / 增量编译
 # - 若 DLCVCAM_BUILD_VERSION 对应提交与当前 HEAD 不同，则按当天日期自动 bump
-# - 一次编译同时产出 IMX296 与 AR0521 两个板型 boot 包
-# - 默认 IMX296 包同时写入根目录 boot.img；两个交付包均带板型后缀
+# - 一次编译产出单一统一 boot.img（同一套 Image 与 dlcvcam-rk3576.dtb 自动兼容 IMX296 与 AR0521）
 # - 同时生成整包完整性 sidecar（不使用签名，仅 .sha256）：
 #     <img>.sha256          整包 SHA-256（防传错包/截断；FIT 内嵌 hash 另由 verify 检查）
 #   板端烧录前：python3 scripts/dlcvcam_verify_bootimg.py verify <img> --require-sidecar
 #
 # 用法:
-#   ./build_bootimg.sh              # 编译并打包 imx296 + ar0521（默认）
-#   ./build_bootimg.sh --board imx296
-#   ./build_bootimg.sh --board ar0521
-#   ./build_bootimg.sh --board all
+#   ./build_bootimg.sh              # 编译并打包统一 boot.img（同时兼容 IMX296 与 AR0521）
 #   ./build_bootimg.sh --force-config   # 强制重新 defconfig + merge
 #   ./build_bootimg.sh --no-bump        # 不自动更新 DLCVCAM_BUILD_VERSION
 #   ./build_bootimg.sh -j4              # 指定并行度
@@ -28,9 +24,7 @@ CROSS_COMPILE=aarch64-linux-gnu-
 DEFCONFIG=lubancat_linux_rk3576_defconfig
 CUT_CONFIG=arch/arm64/configs/dlcvcam_rk3576_kernel_cut.config
 DTB_DIR=arch/arm64/boot/dts/rockchip
-DTB_IMX296=dlcvcam-rk3576.dtb
-DTB_AR0521=dlcvcam-rk3576-ar0521.dtb
-BOARD_SELECT=all
+DTB_NAME=dlcvcam-rk3576.dtb
 BUILD_VERSION_FILE=DLCVCAM_BUILD_VERSION
 KERNEL_VER_PREFIX="6.1.99"
 JOBS="$(nproc 2>/dev/null || echo 8)"
@@ -44,7 +38,7 @@ warn() { printf '\033[1;33m[%s]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
 die()  { printf '\033[1;31m[%s]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*" >&2; exit 1; }
 
 usage() {
-	sed -n '2,19p' "$0" | sed 's/^# \?//'
+	sed -n '2,15p' "$0" | sed 's/^# \?//'
 	exit 0
 }
 
@@ -54,14 +48,6 @@ while [[ $# -gt 0 ]]; do
 		--force-config) FORCE_CONFIG=1; shift ;;
 		--clean-config) CLEAN_CONFIG=1; shift ;;
 		--no-bump) NO_BUMP=1; shift ;;
-		--board)
-			BOARD_SELECT="${2:?--board 需要 imx296|ar0521|all}"
-			shift 2
-			;;
-		--board=*)
-			BOARD_SELECT="${1#*=}"
-			shift
-			;;
 		-j*)
 			if [[ "$1" == "-j" ]]; then
 				JOBS="${2:?-j 需要并行数}"
@@ -86,10 +72,17 @@ need_cmd lz4
 need_cmd git
 need_cmd "${CROSS_COMPILE}gcc"
 
-case "${BOARD_SELECT}" in
-	imx296|ar0521|all) ;;
-	*) die "未知板型: ${BOARD_SELECT}（支持 imx296|ar0521|all）" ;;
-esac
+# scripts/mkimg 首行调用 `env python`，在仅安装 python3 的环境自动补充临时链接
+TMP_PYTHON_BIN=""
+cleanup() {
+	[[ -n "${TMP_PYTHON_BIN}" ]] && rm -rf "${TMP_PYTHON_BIN}"
+}
+trap cleanup EXIT
+if ! command -v python >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+	TMP_PYTHON_BIN="$(mktemp -d)"
+	ln -s "$(command -v python3)" "${TMP_PYTHON_BIN}/python"
+	export PATH="${TMP_PYTHON_BIN}:${PATH}"
+fi
 
 # ---------- 构建编号：相对上次提交该文件的 commit 是否变化 ----------
 # 规则：
@@ -201,22 +194,6 @@ do_initial_config() {
 	ok "配置完成"
 }
 
-selected_boards() {
-	case "${BOARD_SELECT}" in
-		imx296) echo imx296 ;;
-		ar0521) echo ar0521 ;;
-		all) echo imx296 ar0521 ;;
-	esac
-}
-
-dtb_for_board() {
-	case "$1" in
-		imx296) echo "${DTB_IMX296}" ;;
-		ar0521) echo "${DTB_AR0521}" ;;
-		*) die "未知板型: $1" ;;
-	esac
-}
-
 do_build() {
 	log "统一编译 Image / dtbs / modules （-j${JOBS}）..."
 	make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
@@ -227,14 +204,11 @@ do_build() {
 }
 
 verify_build_outputs() {
-	config_has_both_sensors ||
-		die "打包前校验失败: .config 未同时启用 IMX296/AR0521"
-	[[ -s "arch/arm64/boot/Image" ]] || die "缺少 arch/arm64/boot/Image"
-	[[ -s "${DTB_DIR}/${DTB_IMX296}" ]] ||
-		die "缺少 IMX296 DTB: ${DTB_DIR}/${DTB_IMX296}"
-	[[ -s "${DTB_DIR}/${DTB_AR0521}" ]] ||
-		die "缺少 AR0521 DTB: ${DTB_DIR}/${DTB_AR0521}"
-	ok "打包前校验通过：双 sensor 配置 + 双板型 DTB"
+	grep -q '^CONFIG_VIDEO_IMX296=y$' .config || die "编译后缺少 CONFIG_VIDEO_IMX296=y"
+	grep -q '^CONFIG_VIDEO_AR0521=y$' .config || die "编译后缺少 CONFIG_VIDEO_AR0521=y"
+	[[ -f arch/arm64/boot/Image.lz4 ]] || die "缺少 arch/arm64/boot/Image.lz4"
+	[[ -f "${DTB_DIR}/${DTB_NAME}" ]] || die "缺少设备树: ${DTB_DIR}/${DTB_NAME}"
+	ok "打包前校验通过：双传感器驱动配置 + 统一设备树 ${DTB_NAME}"
 }
 
 is_worktree_dirty_except_build_version() {
@@ -291,48 +265,28 @@ write_bootimg_sha256_sidecar() {
 	sha256sum "${img}" | awk -v n="$(basename "${img}")" '{print $1 "  " n}' > "${img}.sha256"
 }
 
-package_board_image() {
-	local board="$1"
-	local dtb out_name build_ver short_sha
-
-	dtb="$(dtb_for_board "${board}")"
-	[[ -f "${DTB_DIR}/${dtb}" ]] || die "缺少板型 DTB: ${DTB_DIR}/${dtb}"
+package_named_images() {
+	local build_ver short_sha out_name kernelrelease build_id git_desc
 
 	build_ver="$(tr -d '[:space:]' < "${BUILD_VERSION_FILE}")"
 	short_sha="$(git rev-parse --short=8 HEAD)"
 	if is_worktree_dirty_except_build_version; then
 		short_sha="${short_sha}-dirty"
 	fi
-	out_name="boot-rk3576-${KERNEL_VER_PREFIX}-${build_ver}-${short_sha}-${board}.img"
+	out_name="boot-rk3576-${KERNEL_VER_PREFIX}-${build_ver}-${short_sha}.img"
 
-	log "打包 ${board} boot.img （DTB=${dtb}）..."
-	BOOT_ITS=boot.its ./scripts/mkimg --dtb "${dtb}"
-	[[ -f boot.img ]] || die "未生成 ${board} boot.img"
+	log "打包统一 boot.img （DTB=${DTB_NAME}，同时兼容 IMX296 与 AR0521）..."
+	BOOT_ITS=boot.its ./scripts/mkimg --dtb "${DTB_NAME}"
+	[[ -f boot.img ]] || die "未生成 boot.img"
 
 	if command -v mkimage >/dev/null 2>&1; then
-		log "${board} FIT 信息："
+		log "FIT 信息："
 		mkimage -l boot.img || true
 	fi
 
 	cp -f boot.img "${out_name}"
 	write_bootimg_sha256_sidecar "${out_name}"
-	PACKAGED_IMAGE="${out_name}"
-}
-
-package_named_images() {
-	local board out_name first_out="" kernelrelease build_id git_desc
-	local PACKAGED_IMAGE=""
-	local -a outputs=()
-
-	for board in $(selected_boards); do
-		package_board_image "${board}"
-		out_name="${PACKAGED_IMAGE}"
-		outputs+=("${out_name}")
-		[[ -n "${first_out}" ]] || first_out="${out_name}"
-	done
-
-	# 根目录 boot.img 与旧入口兼容：默认 all 时为 IMX296；单板选择时为该板。
-	cp -f "${first_out}" boot.img
+	# 根目录 boot.img 保留兼容入口（与统一交付镜像内容一致）。
 	write_bootimg_sha256_sidecar "boot.img"
 
 	kernelrelease="$(make -s ARCH="${ARCH}" kernelrelease 2>/dev/null || true)"
@@ -341,22 +295,15 @@ package_named_images() {
 
 	ok "完成"
 	echo
-	echo "  build selection : ${BOARD_SELECT}"
 	echo "  kernelrelease   : ${kernelrelease:-n/a}"
 	echo "  build version   : ${build_id}"
 	echo "  git             : ${git_desc}"
-	echo "  boot.img        : ${first_out}  (默认板型副本)"
-	for out_name in "${outputs[@]}"; do
-		echo "  交付镜像        : ${out_name}  ($(ls -lh "${out_name}" | awk '{print $5}'))"
-		echo "  整包校验        : ${out_name}.sha256"
-	done
+	echo "  boot.img        : ${out_name}  (同时兼容 IMX296 与 AR0521)"
+	echo "  交付镜像        : ${out_name}  ($(ls -lh "${out_name}" | awk '{print $5}'))"
+	echo "  整包校验        : ${out_name}.sha256"
 	echo
 	echo "烧录前在板卡上校验（不验签，仅 hash）："
-	for out_name in "${outputs[@]}"; do
-		echo "  python3 scripts/dlcvcam_verify_bootimg.py verify ${out_name} --require-sidecar"
-	done
-	echo
-	echo "选择与实机 sensor 匹配的板型包烧录。"
+	echo "  python3 scripts/dlcvcam_verify_bootimg.py verify ${out_name} --require-sidecar"
 }
 
 # ---------- main ----------

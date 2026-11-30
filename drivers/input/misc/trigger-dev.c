@@ -84,8 +84,10 @@ struct trigger_dev {
 	/* 多脉冲时脉冲间隔(us)，DT: trigger-output-pulse-interval-us，0=无间隔 */
 	u32			output_pulse_interval_us;
 
-	/* Trigger action: write payload to sysfs path (Mode B), DT: trigger-path */
+	/* Trigger action: write payload to sysfs path (Mode B), DT: trigger-paths / trigger-path */
 	char			*trigger_path;
+	char			**trigger_paths;
+	unsigned int		num_trigger_paths;
 	/* 写入 sysfs 的内容，DT: trigger-value，默认 "1\n" */
 	char			*trigger_payload;
 	size_t			trigger_payload_len;
@@ -287,6 +289,22 @@ static int trigger_dev_write_once(struct trigger_dev *tdev)
 		return -EINVAL;
 
 	filp = filp_open(tdev->trigger_path, O_WRONLY, 0);
+	if (IS_ERR(filp) && PTR_ERR(filp) == -ENOENT && tdev->num_trigger_paths > 1) {
+		unsigned int i;
+
+		for (i = 0; i < tdev->num_trigger_paths; i++) {
+			if (!tdev->trigger_paths[i] ||
+			    tdev->trigger_paths[i] == tdev->trigger_path)
+				continue;
+			filp = filp_open(tdev->trigger_paths[i], O_WRONLY, 0);
+			if (!IS_ERR(filp)) {
+				tdev->trigger_path = tdev->trigger_paths[i];
+				dev_info(tdev->dev, "resolved trigger_path=%s\n",
+					 tdev->trigger_path);
+				break;
+			}
+		}
+	}
 	if (IS_ERR(filp))
 		return PTR_ERR(filp);
 
@@ -551,8 +569,26 @@ static int trigger_dev_parse_dt(struct device *dev, struct trigger_dev *tdev)
 	 * - preferred: trigger-path = "/sys/..."
 	 * - fallback: trigger-i2c-bus + trigger-i2c-addr (+ optional trigger-attr)
 	 */
-	ret = device_property_read_string(dev, "trigger-path", &path);
-	if (!ret) {
+	ret = device_property_string_array_count(dev, "trigger-paths");
+	if (ret > 0) {
+		const char **raw_paths;
+		int cnt = ret, i;
+
+		raw_paths = devm_kcalloc(dev, cnt, sizeof(*raw_paths), GFP_KERNEL);
+		tdev->trigger_paths = devm_kcalloc(dev, cnt, sizeof(*tdev->trigger_paths), GFP_KERNEL);
+		if (!raw_paths || !tdev->trigger_paths)
+			return -ENOMEM;
+		ret = device_property_read_string_array(dev, "trigger-paths", raw_paths, cnt);
+		if (ret < 0)
+			return ret;
+		for (i = 0; i < cnt; i++) {
+			tdev->trigger_paths[i] = devm_kstrdup(dev, raw_paths[i], GFP_KERNEL);
+			if (!tdev->trigger_paths[i])
+				return -ENOMEM;
+		}
+		tdev->num_trigger_paths = cnt;
+		tdev->trigger_path = tdev->trigger_paths[0];
+	} else if (!device_property_read_string(dev, "trigger-path", &path)) {
 		tdev->trigger_path = devm_kstrdup(dev, path, GFP_KERNEL);
 		if (!tdev->trigger_path)
 			return -ENOMEM;

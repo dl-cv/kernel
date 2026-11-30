@@ -2445,6 +2445,15 @@ static int imx296_identify_model(struct imx296 *sensor)
 
 	model = (uintptr_t)of_device_get_match_data(sensor->dev);
 	if (model) {
+		/* Verify hardware presence on I2C so a shared DTB can probe another sensor. */
+		ret = imx296_write(sensor, IMX296_CTRL00, 0, NULL);
+		if (ret < 0) {
+			dev_info(sensor->dev,
+				 "sensor not responding on I2C (%d), skipping\n",
+				 ret);
+			return -ENODEV;
+		}
+		imx296_write(sensor, IMX296_CTRL00, IMX296_CTRL00_STANDBY, NULL);
 		sensor->mono = model & IMX296_SENSOR_INFO_MONO;
 		return 0;
 	}
@@ -2710,22 +2719,22 @@ static int imx296_probe(struct i2c_client *client,
 
 	mutex_init(&sensor->mutex);
 
-	ret = imx296_init_trigger_pwm(sensor);
-	if (ret)
-		goto err_destroy_mutex;
-
 	ret = imx296_power_on(sensor);
 	if (ret)
 		goto err_destroy_mutex;
+
+	ret = imx296_identify_model(sensor);
+	if (ret)
+		goto err_power;
+
+	ret = imx296_init_trigger_pwm(sensor);
+	if (ret)
+		goto err_power;
 
 	ret = imx296_light_source_init_locked(sensor);
 	if (ret)
 		dev_warn(dev,
 			 "failed to initialize light source gpio (%d)\n", ret);
-
-	ret = imx296_identify_model(sensor);
-	if (ret)
-		goto err_power;
 
 	sensor->crop.left = 0;
 	sensor->crop.top = 0;
