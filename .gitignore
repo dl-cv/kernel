@@ -175,3 +175,9 @@ sphinx_*/
 *.dtb*
 *.scr
 extboot*
+
+# DLCVCAM local build artifacts (not sources)
+*.img.sha256
+/boot-rk3576-*.img
+scripts/__pycache__/
+/dist/
