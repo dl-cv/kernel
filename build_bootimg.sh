@@ -194,6 +194,15 @@ do_initial_config() {
 	ok "配置完成"
 }
 
+do_build() {
+	log "统一编译 Image / dtbs / modules （-j${JOBS}）..."
+	make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
+		Image dtbs modules -j"${JOBS}"
+
+	log "压缩 Image -> Image.lz4 ..."
+	lz4 -f arch/arm64/boot/Image arch/arm64/boot/Image.lz4
+}
+
 verify_build_outputs() {
 	grep -q '^CONFIG_VIDEO_IMX296=y$' .config || die "编译后缺少 CONFIG_VIDEO_IMX296=y"
 	grep -q '^CONFIG_VIDEO_AR0521=y$' .config || die "编译后缺少 CONFIG_VIDEO_AR0521=y"
