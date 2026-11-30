@@ -3,11 +3,7 @@
  *
  * Copyright (c) 2023 Rockchip Electronics Co., Ltd.
  * Copyright (c) 2026 LCKFB <lckfb@sz-jlc.com>
- *********************************************************************
- * Wiki-(Chinese)：https://wiki.lckfb.com/
- * Wiki-(English)：https://wiki.lckfb.com/en/
  *********************************************************************/
-
 
 /*-----------------------------------------------------------
  * Camera Power Enable
@@ -17,15 +13,25 @@
 };
 
 &vcc_1v8_mipi_csi {
-    status = "okay";
+	status = "okay";
 };
 
 &vcc_2v8_mipi_csi {
-    status = "okay";
+	status = "okay";
+};
+
+/* AR0521 module on-board 27 MHz crystal; not a SoC MCLK. */
+/ {
+	ar0521_extclk: ar0521-extclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <27000000>;
+		clock-output-names = "ar0521_extclk";
+	};
 };
 
 /*-----------------------------------------------------------
- * Camera Link Configuration
+ * Camera Link Configuration (auto-detect IMX296 or AR0521)
  *----------------------------------------------------------*/
 &i2c4 {
 	status = "okay";
@@ -35,13 +41,6 @@
 		status = "okay";
 		compatible = "sony,imx296lq";
 		reg = <0x1a>;
-		/* Module has on-board 37.125MHz oscillator, disable board MCLK */
-		/* clocks = <&cru CLK_MIPI_CAMERAOUT_M0>; */
-		/* assigned-clocks = <&cru CLK_MIPI_CAMERAOUT_M0>; */
-		/* assigned-clock-rates = <74250000>; */
-		/* clock-names = "inck"; */
-		/* pinctrl-names = "default"; */
-		/* pinctrl-0 = <&cam_clk0m0_clk0>; */
 		power-domains = <&power RK3576_PD_VI>;
 
 		avdd-supply = <&vcc_mipicsi0_avdd>;
@@ -81,8 +80,52 @@
 			};
 		};
 	};
-};
 
+	ar0521_mipi0: ar0521@36 {
+		status = "okay";
+		compatible = "onnn,ar0521";
+		reg = <0x36>;
+		clocks = <&ar0521_extclk>;
+		clock-names = "extclk";
+		power-domains = <&power RK3576_PD_VI>;
+
+		reset-gpios = <&gpio3 RK_PD4 GPIO_ACTIVE_LOW>;
+
+		/*
+		 * External trigger: PWM output on GPIO0_B5 (pwm1_ch1_m0).
+		 * Polarity normal: idle-low, rising edge starts one AR0521 frame.
+		 */
+		pwm-names = "trigger";
+		pwms = <&pwm1_6ch_1 0 10000000 0>;
+		rockchip,trigger-pulse-us = <800>;
+
+		/* Light source control on GPIO1/OUTPUT1 = GPIO0_C7 */
+		light-source-gpios = <&gpio0 RK_PC7 GPIO_ACTIVE_HIGH>;
+		light-source-active-level = "low";
+		light-source-exposure-advance-us = <0>;
+		light-source-exposure-off-delay-us = <0>;
+
+		pinctrl-names = "default", "active-high";
+		pinctrl-0 = <&camera_light_source_pin>;
+		pinctrl-1 = <&camera_light_source_active_high_pin>;
+
+		rockchip,camera-module-index = <0>;
+		rockchip,camera-module-facing = "back";
+		rockchip,camera-module-name = "AR0521-MIPI";
+		rockchip,camera-module-lens-name = "default";
+
+		/* 0 = FREE_RUN (default), 1 = TRIGGERED_GRR */
+		trigger-mode = <0>;
+
+		port {
+			ar0521_dcphy0_out: endpoint {
+				remote-endpoint = <&dcphy0_in_ar0521>;
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+};
 
 &csi2_dcphy0 {
 	status = "okay";
@@ -100,6 +143,12 @@
 				remote-endpoint = <&imx296_dcphy0_out>;
 				data-lanes = <1>;
 			};
+
+			dcphy0_in_ar0521: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&ar0521_dcphy0_out>;
+				data-lanes = <1 2 3 4>;
+			};
 		};
 		port@1 {
 			reg = <1>;
@@ -113,7 +162,6 @@
 		};
 	};
 };
-
 
 &mipi0_csi2 {
 	status = "okay";
@@ -180,10 +228,6 @@
 	};
 };
 
-
-/*-----------------------------------------------------------
- * MIPI-CSI-0 Link Virtual Interface Enable
- *----------------------------------------------------------*/
 &rkisp_vir0_sditf {
 	status = "okay";
 };
@@ -192,10 +236,6 @@
 	status = "okay";
 };
 
-
-/*-----------------------------------------------------------
- * General Configuration
- *----------------------------------------------------------*/
 &rkcif {
 	status = "okay";
 };
@@ -220,13 +260,12 @@
 	status = "okay";
 };
 
-/*-----------------------------------------------------------
- * PWM1 CH1 for IMX296 external trigger output on GPIO0_B5
- *----------------------------------------------------------*/
 &pwm1_6ch_1 {
 	status = "okay";
 };
-/* Explicit sensor trigger endpoint for this board DTB. */
+
+/* Auto-resolve active sensor sysfs trigger node at runtime */
 &trigger_dev {
-	trigger-path = "/sys/bus/i2c/devices/4-001a/trigger";
+	trigger-paths = "/sys/bus/i2c/devices/4-0036/trigger",
+			"/sys/bus/i2c/devices/4-001a/trigger";
 };

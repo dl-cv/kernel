@@ -4,6 +4,6 @@
 
 /dts-v1/;
 
-/* Default production board: Sony IMX296, 1 lane, inverted trigger. */
+/* Unified DLCVCAM board DTB: auto-detects IMX296 (160W) or AR0521 (500W). */
 #include "dlcvcam-rk3576-board.dtsi"
 #include "dlcvcam-rk3576-csi0.dtsi"

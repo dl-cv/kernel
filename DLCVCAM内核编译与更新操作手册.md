@@ -170,22 +170,17 @@ sudo rkdeveloptool rd                               # 重启
 ## 4. 完整编译更新脚本（推荐）
 
 > **推荐日常使用仓库根目录的 `build_bootimg.sh`**（见下）。  
-> 防砖（U-Boot FIT fallback / boot-try、recovery 金镜像、confirm 服务）**不在本仓库实现**：  
-> - U-Boot：https://github.com/dl-cv/u-boot/pull/1 （`tools/dlcvcam/` 含 confirm 脚本协议副本）  
-> - CamOS Admin：seed recovery、安装 boot-try / WDT、维护脚本 `dlcvcam_sync_boot_to_recovery.sh`
+> 备份恢复机制（U-Boot FIT 回退 / boot-try、recovery 备用恢复镜像、启动确认服务）在 U-Boot 与 CamOS Admin 中维护：  
+> - U-Boot：https://github.com/dl-cv/u-boot/pull/1 （`tools/dlcvcam/` 含启动确认脚本副本）  
+> - CamOS Admin：初始化 recovery 分区、安装 boot-try / 看门狗、维护脚本 `dlcvcam_sync_boot_to_recovery.sh`
 
 ### 4.1 一键编译
 
 ```bash
 cd /path/to/kernel   # 本仓库
 
-# 默认统一构建并打包 IMX296、AR0521 两个板型
+# 编译并打包统一的 boot.img（同一镜像自动兼容 IMX296 与 AR0521）
 ./build_bootimg.sh
-
-# 只构建指定板型
-./build_bootimg.sh --board imx296
-./build_bootimg.sh --board ar0521
-./build_bootimg.sh --board all
 
 # 内存较小时降低并行度
 ./build_bootimg.sh -j4
@@ -200,28 +195,25 @@ cd /path/to/kernel   # 本仓库
 ./build_bootimg.sh --no-bump
 ```
 
-板型与 DTB 映射：
+统一设备树 `dlcvcam-rk3576.dtb` 同时声明两款相机节点，启动时按硬件 I2C 探测结果自动启用对应驱动：
 
-| `--board` | DTB | CSI0 配置 |
-|-----------|-----|-----------|
-| `imx296`（默认主线） | `dlcvcam-rk3576.dtb` | `0x1a`、1 lane、37.125 MHz 板载时钟、PWM inverted |
-| `ar0521` | `dlcvcam-rk3576-ar0521.dtb` | `0x36`、4 lanes、27 MHz 板载时钟、PWM normal |
+| 传感器 | I2C 地址 | CSI0 配置 |
+|--------|----------|-----------|
+| `IMX296`（160W） | `0x1a` | 1 lane、37.125 MHz 板载时钟、PWM 反相 |
+| `AR0521`（500W） | `0x36` | 4 lanes、27 MHz 板载时钟、PWM 正相 |
 
-`dlcvcam_rk3576_kernel_cut.config` 同时启用 `CONFIG_VIDEO_IMX296=y` 与 `CONFIG_VIDEO_AR0521=y`，统一 `Image` 不因板型重复编译。正式入口在编译前自动补齐并校验这两项配置，编译后再次校验两项配置和两个 DTB，通过后才打包。
+`dlcvcam_rk3576_kernel_cut.config` 同时启用 `CONFIG_VIDEO_IMX296=y` 与 `CONFIG_VIDEO_AR0521=y`。脚本在编译前自动补齐并校验这两项配置，编译后生成单一 FIT 镜像 `boot.img`，两款相机共用同一份固件，无需区分烧录包。
 
 ### 4.2 脚本会做什么
 
-1. **构建编号**：按 `DLCVCAM_BUILD_VERSION`（`YYYYMMDDNN`）规则自动 bump（见 §2.1）。  
-2. **配置**：无合适 `.config` 时 `lubancat_linux_rk3576_defconfig` + `dlcvcam_rk3576_kernel_cut.config`，同时启用两个 sensor 驱动。
-3. **编译打包**：统一编译一次 `Image` / `dtbs` / `modules` → `Image.lz4`，再分别以两个 DTB 生成 FIT `boot.img`。
-4. **交付文件名**（根目录 `boot.img` 保留兼容入口）：
+1. **构建编号**：按 `DLCVCAM_BUILD_VERSION`（`YYYYMMDDNN`）规则自动递增（见 §2.1）。  
+2. **配置**：无合适 `.config` 时执行 `lubancat_linux_rk3576_defconfig` + `dlcvcam_rk3576_kernel_cut.config`，同时启用两款传感器驱动。
+3. **编译打包**：编译一次 `Image` / `dtbs` / `modules` → `Image.lz4`，以统一设备树 `dlcvcam-rk3576.dtb` 生成单一 FIT `boot.img`。
+4. **交付文件名**（同时保留根目录 `boot.img` 副本）：
 
 ```text
-boot-rk3576-6.1.99-<YYYYMMDDNN>-<git短sha[.dirty]>-imx296.img
-boot-rk3576-6.1.99-<YYYYMMDDNN>-<git短sha[.dirty]>-ar0521.img
+boot-rk3576-6.1.99-<YYYYMMDDNN>-<git短sha[.dirty]>.img
 ```
-
-默认 `--board all` 时根目录 `boot.img` 是 IMX296 包副本；使用单板参数时是该板型包副本。烧录必须选择与实机 sensor 匹配的 DTB/包。
 
 5. **完整性 sidecar（无签名，仅整包 hash）**：为 `boot.img` 与交付镜像各生成：
 
@@ -244,8 +236,7 @@ FIT 镜像本身在打包时已写入各 image 的内嵌 `sha256`（见 `boot.it
 
 ```bash
 ls -lh boot.img boot-rk3576-*.img boot-rk3576-*.img.sha256
-mkimage -l boot-rk3576-*-imx296.img
-mkimage -l boot-rk3576-*-ar0521.img
+mkimage -l boot-rk3576-*.img
 
 # 本地再验一次（打包脚本结束时已自检）
 python3 scripts/dlcvcam_verify_bootimg.py verify boot-rk3576-*.img --require-sidecar
@@ -286,7 +277,7 @@ python3 scripts/dlcvcam_verify_bootimg.py gen-sidecar boot-rk3576-....img
 | boot FIT 坏 → 读 recovery | [u-boot#1](https://github.com/dl-cv/u-boot/pull/1) `fit.c` |
 | 合法 FIT 起不来 → boot-try 计数 | 同上；misc@48KiB `DCBT` |
 | multi-user 后清计数 | u-boot `tools/dlcvcam/` + **Admin** 安装 confirm unit |
-| recovery 金镜像 status/sync/restore | **CamOS Admin** `dlcvcam_sync_boot_to_recovery.sh` |
+| recovery 备用恢复镜像 status/sync/restore | **CamOS Admin** `dlcvcam_sync_boot_to_recovery.sh` |
 | 硬挂复位 | Admin `10-dlcvcam-watchdog.conf`（`RuntimeWatchdogSec`） |
 | 升级前 seed recovery / 只写 boot | Admin 内核升级逻辑 |
 
@@ -294,7 +285,7 @@ python3 scripts/dlcvcam_verify_bootimg.py gen-sidecar boot-rk3576-....img
 
 **原则（产品路径）：**
 
-- 日常升级**只写 boot**；recovery 为金镜像，稳定后才手工提升。  
+- 日常升级**只写 boot**；recovery 为备用恢复镜像，稳定后才手工提升。  
 - 不使用完整 userspace bootguard 状态机。  
 - 板端安装与操作以 Admin 上述文档及 u-boot `tools/dlcvcam/README.md` 为准。
 

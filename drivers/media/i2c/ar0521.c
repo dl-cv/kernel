@@ -3908,22 +3908,22 @@ static int ar0521_probe(struct i2c_client *client)
 	atomic_set(&sensor->grr_released, 0);
 	atomic_set(&sensor->grr_release_requested, 0);
 
-	ret = ar0521_init_trigger_pwm(sensor);
-	if (ret)
-		goto err_destroy_mutex;
-
 	ret = ar0521_power_on(sensor);
 	if (ret)
 		goto err_destroy_mutex;
+
+	ret = ar0521_identify(sensor);
+	if (ret)
+		goto err_power;
+
+	ret = ar0521_init_trigger_pwm(sensor);
+	if (ret)
+		goto err_power;
 
 	ret = ar0521_light_source_init_locked(sensor);
 	if (ret)
 		dev_warn(dev, "failed to initialize light source gpio (%d)\n",
 			 ret);
-
-	ret = ar0521_identify(sensor);
-	if (ret)
-		goto err_power;
 
 	sensor->crop.left = AR0521_DEFAULT_LEFT;
 	sensor->crop.top = AR0521_DEFAULT_TOP;
