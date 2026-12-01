@@ -1245,6 +1245,9 @@ static int sditf_start_stream(struct sditf_priv *priv)
 	int i = 0;
 
 	sditf_get_fmt(&priv->sd, NULL, &fmt);
+	if (cif_dev->chip_id == CHIP_RK3576_CIF &&
+	    priv->mode.rdbk_mode == RKISP_VICAP_ONLINE)
+		rkcif_reset_vicap_i0clk_quiescent(cif_dev, false);
 	if (priv->mode.rdbk_mode == RKISP_VICAP_ONLINE) {
 		sditf_enable_immediately(priv);
 		mode = RKCIF_STREAM_MODE_TOISP;
@@ -1300,8 +1303,11 @@ static int sditf_stop_stream(struct sditf_priv *priv)
 		}
 	}
 	mutex_unlock(&hw_dev->dev_lock);
-	if (toisp_off)
+	if (toisp_off) {
 		sditf_disable_immediately(priv);
+		if (cif_dev->chip_id == CHIP_RK3576_CIF)
+			rkcif_reset_vicap_i0clk_quiescent(cif_dev, true);
+	}
 	priv->toisp_inf.ch_info[0].is_valid = false;
 	priv->toisp_inf.ch_info[1].is_valid = false;
 	priv->toisp_inf.ch_info[2].is_valid = false;

@@ -1132,6 +1132,8 @@ int rkcif_set_fmt(struct rkcif_stream *stream,
 void rkcif_enable_dma_capture(struct rkcif_stream *stream, bool is_only_enable);
 
 void rkcif_do_soft_reset(struct rkcif_device *dev);
+int rkcif_reset_vicap_i0clk_quiescent(struct rkcif_device *cif_dev,
+				      bool check_sditf_idle);
 
 u32 rkcif_mbus_pixelcode_to_v4l2(u32 pixelcode);
 
