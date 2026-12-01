@@ -25,6 +25,7 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hrtimer.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -35,6 +36,7 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include <linux/ktime.h>
 #include <linux/workqueue.h>
@@ -71,8 +73,14 @@ struct trigger_dev {
 	u32			key_code;
 	bool			pressed;
 
-	/* Debounce (ms). If 0, handle state immediately (no debounce). */
+	/* Debounce (us). If 0, handle state immediately (no debounce). */
+	u32			debounce_us;
 	u32			debounce_ms;
+	struct hrtimer		debounce_timer;
+	raw_spinlock_t		debounce_lock;
+	bool			debounced_active;
+	bool			debounce_pending;
+	bool			debounce_target;
 	struct delayed_work	debounce_work;
 
 	/* Trigger action: direct GPIO pulse (Mode A), DT: trigger-output-gpios */
@@ -114,12 +122,14 @@ struct trigger_dev {
 	atomic64_t		trigger_suppressed_count;
 	atomic64_t		gate_pending_dropped;
 	atomic64_t		gate_irq_count;
+	atomic64_t		glitch_dropped_count;
 	u32			max_pending;
 	u64			last_irq_ns;
 };
 
 #define TRIGGER_OUTPUT_PULSE_US_DEFAULT	50
 #define TRIGGER_OUTPUT_PULSE_COUNT_DEFAULT	1
+#define TRIGGER_DEV_DEBOUNCE_MAX_US	1000000U
 
 static const char *trigger_dev_input_mode_name(enum trigger_dev_input_mode mode)
 {
@@ -149,12 +159,13 @@ static int trigger_dev_parse_input_mode(const char *buf,
 }
 
 static unsigned int
-trigger_dev_irq_type_for_mode(struct trigger_dev *tdev,
-			      enum trigger_dev_input_mode mode)
+trigger_dev_irq_type_for_config(struct trigger_dev *tdev,
+				enum trigger_dev_input_mode mode,
+				u32 debounce_us)
 {
 	bool active_low = gpiod_is_active_low(tdev->input_gpiod);
 
-	if (mode == TRIGGER_DEV_INPUT_MODE_BUTTON)
+	if (mode == TRIGGER_DEV_INPUT_MODE_BUTTON || debounce_us > 0)
 		return IRQ_TYPE_EDGE_BOTH;
 
 	return active_low ? IRQ_TYPE_EDGE_FALLING : IRQ_TYPE_EDGE_RISING;
@@ -162,23 +173,34 @@ trigger_dev_irq_type_for_mode(struct trigger_dev *tdev,
 
 static int trigger_dev_refresh_pressed_state(struct trigger_dev *tdev)
 {
+	unsigned long flags;
 	int val;
 
 	val = gpiod_get_value_cansleep(tdev->input_gpiod);
 	if (val < 0)
 		return val;
 
+	raw_spin_lock_irqsave(&tdev->debounce_lock, flags);
 	tdev->pressed = !!val;
+	tdev->debounced_active = !!val;
+	tdev->debounce_pending = false;
+	raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
 	return 0;
 }
 
 static int trigger_dev_set_input_mode(struct trigger_dev *tdev,
 				      enum trigger_dev_input_mode mode)
 {
-	unsigned int irq_type = trigger_dev_irq_type_for_mode(tdev, mode);
+	u32 debounce_us;
+	unsigned int irq_type;
 	int ret;
 
+	mutex_lock(&tdev->config_mutex);
+	debounce_us = READ_ONCE(tdev->debounce_us);
+	irq_type = trigger_dev_irq_type_for_config(tdev, mode, debounce_us);
+
 	disable_irq(tdev->irq);
+	hrtimer_cancel(&tdev->debounce_timer);
 	cancel_delayed_work_sync(&tdev->debounce_work);
 
 	ret = irq_set_irq_type(tdev->irq, irq_type);
@@ -189,6 +211,38 @@ static int trigger_dev_set_input_mode(struct trigger_dev *tdev,
 	}
 
 	enable_irq(tdev->irq);
+	mutex_unlock(&tdev->config_mutex);
+	return ret;
+}
+
+static int trigger_dev_set_debounce_us(struct trigger_dev *tdev, u32 debounce_us)
+{
+	enum trigger_dev_input_mode mode;
+	unsigned int irq_type;
+	int ret;
+
+	if (debounce_us > TRIGGER_DEV_DEBOUNCE_MAX_US)
+		return -EINVAL;
+
+	mutex_lock(&tdev->config_mutex);
+	mode = READ_ONCE(tdev->input_mode);
+	irq_type = trigger_dev_irq_type_for_config(tdev, mode, debounce_us);
+
+	disable_irq(tdev->irq);
+	hrtimer_cancel(&tdev->debounce_timer);
+	cancel_delayed_work_sync(&tdev->debounce_work);
+
+	ret = irq_set_irq_type(tdev->irq, irq_type);
+	if (!ret) {
+		ret = trigger_dev_refresh_pressed_state(tdev);
+		if (!ret) {
+			WRITE_ONCE(tdev->debounce_us, debounce_us);
+			WRITE_ONCE(tdev->debounce_ms, debounce_us / 1000U);
+		}
+	}
+
+	enable_irq(tdev->irq);
+	mutex_unlock(&tdev->config_mutex);
 	return ret;
 }
 
@@ -211,6 +265,7 @@ static int trigger_dev_set_enabled(struct trigger_dev *tdev, bool enable)
 
 		/* Keep IRQs live to avoid core resend; disabled edges are counted. */
 		synchronize_irq(tdev->irq);
+		hrtimer_cancel(&tdev->debounce_timer);
 		cancel_delayed_work_sync(&tdev->debounce_work);
 		cancel_work_sync(&tdev->trigger_work);
 
@@ -460,6 +515,9 @@ static void trigger_dev_debounce_work(struct work_struct *work)
 {
 	struct trigger_dev *tdev =
 		container_of(to_delayed_work(work), struct trigger_dev, debounce_work);
+	unsigned long flags;
+	bool active;
+	int pending;
 	int val;
 
 	mutex_lock(&tdev->gate_mutex);
@@ -474,14 +532,82 @@ static void trigger_dev_debounce_work(struct work_struct *work)
 		return;
 	}
 
+	if (READ_ONCE(tdev->input_mode) == TRIGGER_DEV_INPUT_MODE_EDGE) {
+		active = !!val;
+		raw_spin_lock_irqsave(&tdev->debounce_lock, flags);
+		tdev->debounce_pending = false;
+		if (active != tdev->debounced_active) {
+			tdev->debounced_active = active;
+			if (active) {
+				pending = atomic_inc_return(&tdev->trigger_pending);
+				if ((u32)pending > tdev->max_pending)
+					tdev->max_pending = pending;
+				schedule_work(&tdev->trigger_work);
+				if (pending > 1)
+					dev_warn(tdev->dev, "触发排队中 pending=%d\n", pending);
+			}
+		} else if (!tdev->debounced_active) {
+			atomic64_inc(&tdev->glitch_dropped_count);
+		}
+		raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
+		mutex_unlock(&tdev->gate_mutex);
+		return;
+	}
+
 	trigger_dev_handle_state(tdev, !!val);
 	mutex_unlock(&tdev->gate_mutex);
+}
+
+static enum hrtimer_restart trigger_dev_debounce_hrtimer_cb(struct hrtimer *timer)
+{
+	struct trigger_dev *tdev =
+		container_of(timer, struct trigger_dev, debounce_timer);
+	unsigned long flags;
+	bool raw_active;
+	int pending;
+
+	raw_spin_lock_irqsave(&tdev->debounce_lock, flags);
+	if (!READ_ONCE(tdev->enabled) || !tdev->debounce_pending) {
+		tdev->debounce_pending = false;
+		raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+
+	if (READ_ONCE(tdev->input_mode) == TRIGGER_DEV_INPUT_MODE_BUTTON) {
+		tdev->debounce_pending = false;
+		raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
+		mod_delayed_work(system_wq, &tdev->debounce_work, 0);
+		return HRTIMER_NORESTART;
+	}
+
+	raw_active = !!gpiod_get_value(tdev->input_gpiod);
+	tdev->debounce_pending = false;
+	if (raw_active == tdev->debounce_target &&
+	    raw_active != tdev->debounced_active) {
+		tdev->debounced_active = raw_active;
+		if (raw_active) {
+			pending = atomic_inc_return(&tdev->trigger_pending);
+			if ((u32)pending > tdev->max_pending)
+				tdev->max_pending = pending;
+			schedule_work(&tdev->trigger_work);
+			if (pending > 1)
+				dev_warn(tdev->dev, "触发排队中 pending=%d\n", pending);
+		}
+	} else if (!tdev->debounced_active) {
+		atomic64_inc(&tdev->glitch_dropped_count);
+	}
+	raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
+
+	return HRTIMER_NORESTART;
 }
 
 static irqreturn_t trigger_dev_irq(int irq, void *dev_id)
 {
 	struct trigger_dev *tdev = dev_id;
 	enum trigger_dev_input_mode input_mode = READ_ONCE(tdev->input_mode);
+	u32 debounce_us = READ_ONCE(tdev->debounce_us);
+	unsigned long flags;
+	bool raw_active;
 	int pending;
 
 	tdev->last_irq_ns = ktime_get_ns();
@@ -492,24 +618,54 @@ static irqreturn_t trigger_dev_irq(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 
-	/*
-	 * Fast edge mode:
-	 * Queue one trigger for each active edge. This is intended for clean
-	 * external pulses where the rising edge should be ignored and the input
-	 * may already bounce back before deferred work runs.
-	 */
 	if (input_mode == TRIGGER_DEV_INPUT_MODE_EDGE) {
-		pending = atomic_inc_return(&tdev->trigger_pending);
-		if ((u32)pending > tdev->max_pending)
-			tdev->max_pending = pending;
-		schedule_work(&tdev->trigger_work);
-		if (pending > 1)
-			dev_warn(tdev->dev, "触发排队中 pending=%d\n", pending);
+		if (debounce_us == 0) {
+			pending = atomic_inc_return(&tdev->trigger_pending);
+			if ((u32)pending > tdev->max_pending)
+				tdev->max_pending = pending;
+			schedule_work(&tdev->trigger_work);
+			if (pending > 1)
+				dev_warn(tdev->dev, "触发排队中 pending=%d\n", pending);
+			return IRQ_HANDLED;
+		}
+
+		if (gpiod_cansleep(tdev->input_gpiod)) {
+			mod_delayed_work(system_wq, &tdev->debounce_work,
+					 usecs_to_jiffies(debounce_us));
+			return IRQ_HANDLED;
+		}
+
+		raw_spin_lock_irqsave(&tdev->debounce_lock, flags);
+		raw_active = !!gpiod_get_value(tdev->input_gpiod);
+		if (raw_active != tdev->debounced_active) {
+			tdev->debounce_target = raw_active;
+			tdev->debounce_pending = true;
+			hrtimer_start(&tdev->debounce_timer,
+				      ns_to_ktime((u64)debounce_us * 1000ULL),
+				      HRTIMER_MODE_REL_HARD);
+		} else if (tdev->debounce_pending) {
+			hrtimer_try_to_cancel(&tdev->debounce_timer);
+			tdev->debounce_pending = false;
+			if (!tdev->debounced_active)
+				atomic64_inc(&tdev->glitch_dropped_count);
+		}
+		raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
 		return IRQ_HANDLED;
 	}
 
-	mod_delayed_work(system_wq, &tdev->debounce_work,
-			 msecs_to_jiffies(tdev->debounce_ms));
+	if (debounce_us == 0) {
+		mod_delayed_work(system_wq, &tdev->debounce_work, 0);
+	} else if (gpiod_cansleep(tdev->input_gpiod)) {
+		mod_delayed_work(system_wq, &tdev->debounce_work,
+				 usecs_to_jiffies(debounce_us));
+	} else {
+		raw_spin_lock_irqsave(&tdev->debounce_lock, flags);
+		tdev->debounce_pending = true;
+		hrtimer_start(&tdev->debounce_timer,
+			      ns_to_ktime((u64)debounce_us * 1000ULL),
+			      HRTIMER_MODE_REL_HARD);
+		raw_spin_unlock_irqrestore(&tdev->debounce_lock, flags);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -526,9 +682,18 @@ static int trigger_dev_parse_dt(struct device *dev, struct trigger_dev *tdev)
 	tdev->key_code = KEY_CAMERA;
 	device_property_read_u32(dev, "linux,code", &tdev->key_code);
 
-	/* Debounce (ms). Default 0 = no debounce. */
-	tdev->debounce_ms = 0;
-	device_property_read_u32(dev, "debounce-ms", &tdev->debounce_ms);
+	/* Debounce (us). Prefer debounce-us, fallback to debounce-ms * 1000. */
+	tdev->debounce_us = 0;
+	if (!device_property_read_u32(dev, "debounce-us", &tdev->debounce_us)) {
+		if (tdev->debounce_us > TRIGGER_DEV_DEBOUNCE_MAX_US)
+			tdev->debounce_us = TRIGGER_DEV_DEBOUNCE_MAX_US;
+	} else if (!device_property_read_u32(dev, "debounce-ms", &tdev->debounce_ms)) {
+		if (tdev->debounce_ms > TRIGGER_DEV_DEBOUNCE_MAX_US / 1000U)
+			tdev->debounce_us = TRIGGER_DEV_DEBOUNCE_MAX_US;
+		else
+			tdev->debounce_us = tdev->debounce_ms * 1000U;
+	}
+	tdev->debounce_ms = tdev->debounce_us / 1000U;
 
 	tdev->input_mode = TRIGGER_DEV_INPUT_MODE_EDGE;
 	input_mode = "edge";
@@ -623,13 +788,6 @@ static int trigger_dev_parse_dt(struct device *dev, struct trigger_dev *tdev)
 	/* Default mode: prefer gpio when both configured */
 	tdev->mode_use_gpio = tdev->output_gpiod;
 
-	/* Try hardware debounce if available, else keep software debounce. */
-	if (tdev->debounce_ms) {
-		ret = gpiod_set_debounce(tdev->input_gpiod, tdev->debounce_ms * 1000);
-		if (!ret)
-			tdev->debounce_ms = 0;
-	}
-
 	return 0;
 }
 
@@ -684,6 +842,9 @@ static int trigger_dev_probe(struct platform_device *pdev)
 	input_set_capability(tdev->input, EV_KEY, tdev->key_code);
 	input_set_drvdata(tdev->input, tdev);
 
+	raw_spin_lock_init(&tdev->debounce_lock);
+	hrtimer_init(&tdev->debounce_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+	tdev->debounce_timer.function = trigger_dev_debounce_hrtimer_cb;
 	INIT_DELAYED_WORK(&tdev->debounce_work, trigger_dev_debounce_work);
 	INIT_WORK(&tdev->trigger_work, trigger_dev_trigger_work);
 	mutex_init(&tdev->config_mutex);
@@ -696,6 +857,7 @@ static int trigger_dev_probe(struct platform_device *pdev)
 	atomic64_set(&tdev->trigger_suppressed_count, 0);
 	atomic64_set(&tdev->gate_pending_dropped, 0);
 	atomic64_set(&tdev->gate_irq_count, 0);
+	atomic64_set(&tdev->glitch_dropped_count, 0);
 	tdev->max_pending = 0;
 	tdev->last_irq_ns = 0;
 
@@ -719,8 +881,9 @@ static int trigger_dev_probe(struct platform_device *pdev)
 	tdev->irq = irq;
 
 	ret = irq_set_irq_type(tdev->irq,
-			       trigger_dev_irq_type_for_mode(tdev,
-							      tdev->input_mode));
+			       trigger_dev_irq_type_for_config(tdev,
+								tdev->input_mode,
+								tdev->debounce_us));
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to configure irq type\n");
 
@@ -731,19 +894,19 @@ static int trigger_dev_probe(struct platform_device *pdev)
 
 	gpio = desc_to_gpio(tdev->input_gpiod);
 	active_low = gpiod_is_active_low(tdev->input_gpiod);
-	dev_info(dev, "ready: gpio=%d irq=%d active_low=%d input_mode=%s debounce_ms=%u key_code=%u mode=%s enabled=%d\n",
+	dev_info(dev, "ready: gpio=%d irq=%d active_low=%d input_mode=%s debounce_us=%u key_code=%u mode=%s enabled=%d\n",
 		 gpio,
 		 tdev->irq,
 		 active_low,
 		 trigger_dev_input_mode_name(tdev->input_mode),
-		 tdev->debounce_ms,
+		 tdev->debounce_us,
 		 tdev->key_code,
 		 tdev->output_gpiod ?
 		 "direct-gpio-pulse" : "sysfs-write",
 		 READ_ONCE(tdev->enabled));
 	if (tdev->input_mode == TRIGGER_DEV_INPUT_MODE_BUTTON &&
-	    !tdev->debounce_ms)
-		dev_warn(dev, "button input mode is selected with debounce-ms=0; mechanical keys may still bounce\n");
+	    !tdev->debounce_us)
+		dev_warn(dev, "button input mode is selected with debounce-us=0; mechanical keys may still bounce\n");
 	if (tdev->output_gpiod)
 		dev_info(dev, "  output_gpio=%d pulse_us=%u\n",
 			 desc_to_gpio(tdev->output_gpiod),
@@ -801,8 +964,8 @@ static ssize_t input_mode_store(struct device *dev,
 
 	dev_info(dev, "input mode switched to %s\n",
 		 trigger_dev_input_mode_name(mode));
-	if (mode == TRIGGER_DEV_INPUT_MODE_BUTTON && !tdev->debounce_ms)
-		dev_warn(dev, "button input mode is selected with debounce-ms=0; mechanical keys may still bounce\n");
+	if (mode == TRIGGER_DEV_INPUT_MODE_BUTTON && !READ_ONCE(tdev->debounce_us))
+		dev_warn(dev, "button input mode is selected with debounce-us=0; mechanical keys may still bounce\n");
 
 	return count;
 }
@@ -1039,6 +1202,50 @@ static ssize_t result_led_enable_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(result_led_enable);
 
+/* Sysfs: debounce_us (0..1000000 us) */
+static ssize_t debounce_us_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct trigger_dev *tdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(tdev->debounce_us));
+}
+
+static ssize_t debounce_us_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct trigger_dev *tdev = dev_get_drvdata(dev);
+	u32 v;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &v);
+	if (ret || v > TRIGGER_DEV_DEBOUNCE_MAX_US)
+		return -EINVAL;
+
+	ret = trigger_dev_set_debounce_us(tdev, v);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "debounce_us updated to %u\n", v);
+	return count;
+}
+static DEVICE_ATTR_RW(debounce_us);
+
+/* Sysfs: line_status (0=空闲, 1=触发/有效电平) */
+static ssize_t line_status_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct trigger_dev *tdev = dev_get_drvdata(dev);
+	int val = gpiod_get_value_cansleep(tdev->input_gpiod);
+
+	if (val < 0)
+		return val;
+
+	return sysfs_emit(buf, "%d\n", !!val);
+}
+static DEVICE_ATTR_RO(line_status);
+
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct trigger_dev *tdev = dev_get_drvdata(dev);
@@ -1046,7 +1253,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 	u64 ago_us = tdev->last_irq_ns ? div_u64(now - tdev->last_irq_ns, 1000) : 0;
 
 	return sysfs_emit(buf,
-			  "enabled=%d irq=%lld ok=%lld fail=%lld suppressed=%lld pending=%d max_pending=%u last_irq_ago_us=%llu input_mode=%s debounce_ms=%u gate_irq=%lld gate_pending_dropped=%lld\n",
+			  "enabled=%d irq=%lld ok=%lld fail=%lld suppressed=%lld pending=%d max_pending=%u last_irq_ago_us=%llu input_mode=%s debounce_ms=%u gate_irq=%lld gate_pending_dropped=%lld debounce_us=%u glitch_dropped=%lld\n",
 			  READ_ONCE(tdev->enabled),
 			  atomic64_read(&tdev->irq_count),
 			  atomic64_read(&tdev->trigger_ok_count),
@@ -1056,14 +1263,18 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			  tdev->max_pending,
 			  ago_us,
 			  trigger_dev_input_mode_name(READ_ONCE(tdev->input_mode)),
-			  tdev->debounce_ms,
+			  READ_ONCE(tdev->debounce_ms),
 			  atomic64_read(&tdev->gate_irq_count),
-			  atomic64_read(&tdev->gate_pending_dropped));
+			  atomic64_read(&tdev->gate_pending_dropped),
+			  READ_ONCE(tdev->debounce_us),
+			  atomic64_read(&tdev->glitch_dropped_count));
 }
 static DEVICE_ATTR_RO(stats);
 
 static struct attribute *trigger_dev_attrs[] = {
 	&dev_attr_input_mode.attr,
+	&dev_attr_debounce_us.attr,
+	&dev_attr_line_status.attr,
 	&dev_attr_mode.attr,
 	&dev_attr_pulse_count.attr,
 	&dev_attr_pulse_interval_us.attr,
@@ -1080,6 +1291,7 @@ static int trigger_dev_remove(struct platform_device *pdev)
 	struct trigger_dev *tdev = platform_get_drvdata(pdev);
 
 	if (tdev) {
+		hrtimer_cancel(&tdev->debounce_timer);
 		cancel_delayed_work_sync(&tdev->debounce_work);
 		cancel_work_sync(&tdev->trigger_work);
 	}

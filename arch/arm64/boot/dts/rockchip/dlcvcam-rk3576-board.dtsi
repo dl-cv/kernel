@@ -279,7 +279,7 @@
 
 		/* Input mode: edge for clean external pulses */
 		trigger-input-mode = "edge";
-		debounce-ms = <10>;
+		debounce-us = <50>;
 		linux,code = <KEY_CAMERA>;
 
 		/* Result LEDs */
