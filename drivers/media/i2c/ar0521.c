@@ -2209,16 +2209,15 @@ static ssize_t trigger_store(struct device *dev, struct device_attribute *attr,
 	}
 
 	mutex_lock(&sensor->mutex);
-	if (sensor->grr_faulted)
+	if (sensor->grr_faulted) {
 		ret = -EIO;
-	else if (sensor->grr_rearm)
+	} else if (sensor->grr_rearm) {
 		ret = ar0521_grr_trigger_locked(sensor);
-	else
-		ret = ar0521_ers_trigger_locked(sensor);
-	if (sensor->grr_rearm)
 		sensor->grr_last_ret = ret;
-	else
+	} else {
+		ret = ar0521_ers_trigger_locked(sensor);
 		sensor->ers_last_ret = ret;
+	}
 	mutex_unlock(&sensor->mutex);
 
 	return ret ? ret : count;
@@ -2825,6 +2824,12 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 			goto restore;
 	}
 
+	if (sensor->grr_faulted) {
+		ret = ar0521_init_trigger_pwm(sensor);
+		if (ret)
+			goto restore;
+	}
+
 	ret = ar0521_apply_mode_regs_locked(sensor, new_mode);
 	if (ret)
 		goto restore;
@@ -2839,6 +2844,7 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 
 	sensor->active_mode = new_mode;
 	sensor->streaming = true;
+	sensor->grr_faulted = false;
 	pm_runtime_put(sensor->dev);
 	return 0;
 

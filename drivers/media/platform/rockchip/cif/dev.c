@@ -1040,23 +1040,14 @@ static ssize_t rkcif_store_get_exp_mode(struct device *dev,
 static DEVICE_ATTR(is_support_get_exp, 0600,
 		   rkcif_show_get_exp_mode, rkcif_store_get_exp_mode);
 
-static ssize_t rkcif_store_vicap_i0clk_reset_now(struct device *dev,
-						 struct device_attribute *attr,
-						 const char *buf, size_t len)
+int rkcif_reset_vicap_i0clk_quiescent(struct rkcif_device *cif_dev,
+				      bool check_sditf_idle)
 {
-	struct rkcif_device *cif_dev = dev_get_drvdata(dev);
 	struct rkcif_hw *hw;
 	int cif_pm_ref;
 	int hw_pm_ref;
 	int ret;
-	int val;
 	int i;
-
-	ret = kstrtoint(buf, 0, &val);
-	if (ret)
-		return ret;
-	if (val != 1)
-		return -EINVAL;
 
 	if (!cif_dev || cif_dev->chip_id != CHIP_RK3576_CIF ||
 	    cif_dev->inf_id != RKCIF_MIPI_LVDS ||
@@ -1082,11 +1073,13 @@ static ssize_t rkcif_store_vicap_i0clk_reset_now(struct device *dev,
 			goto unlock_stream;
 		}
 	}
-	for (i = 0; i < cif_dev->sditf_cnt; i++) {
-		if (cif_dev->sditf[i] &&
-		    atomic_read(&cif_dev->sditf[i]->stream_cnt)) {
-			ret = -EBUSY;
-			goto unlock_stream;
+	if (check_sditf_idle) {
+		for (i = 0; i < cif_dev->sditf_cnt; i++) {
+			if (cif_dev->sditf[i] &&
+			    atomic_read(&cif_dev->sditf[i]->stream_cnt)) {
+				ret = -EBUSY;
+				goto unlock_stream;
+			}
 		}
 	}
 
@@ -1112,10 +1105,6 @@ static ssize_t rkcif_store_vicap_i0clk_reset_now(struct device *dev,
 	}
 
 	ret = rkcif_hw_reset_vicap_i0clk(hw);
-	if (!ret) {
-		dev_info(cif_dev->dev, "VICAP I0CLK reset completed at READY boundary\n");
-		ret = len;
-	}
 
 unlock_hw:
 	mutex_unlock(&hw->dev_lock);
@@ -1124,6 +1113,28 @@ put_cif_pm:
 	pm_runtime_put(cif_dev->dev);
 unlock_stream:
 	mutex_unlock(&cif_dev->stream_lock);
+	return ret;
+}
+
+static ssize_t rkcif_store_vicap_i0clk_reset_now(struct device *dev,
+						 struct device_attribute *attr,
+						 const char *buf, size_t len)
+{
+	struct rkcif_device *cif_dev = dev_get_drvdata(dev);
+	int ret;
+	int val;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val != 1)
+		return -EINVAL;
+
+	ret = rkcif_reset_vicap_i0clk_quiescent(cif_dev, true);
+	if (!ret) {
+		dev_info(cif_dev->dev, "VICAP I0CLK reset completed at READY boundary\n");
+		return len;
+	}
 	return ret;
 }
 
