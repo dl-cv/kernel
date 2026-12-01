@@ -35,7 +35,10 @@
 #ifndef _RKISP_DEV_H
 #define _RKISP_DEV_H
 
+#include <linux/atomic.h>
+#include <linux/notifier.h>
 #include <linux/rcupdate.h>
+#include <linux/rkcif-csi2-err.h>
 #include <linux/spinlock.h>
 
 #include "capture.h"
@@ -55,6 +58,9 @@
 
 #define DRIVER_NAME "rkisp"
 #define ISP_VDEV_NAME DRIVER_NAME  "_ispdev"
+
+#define RKISP_RX_ERR_ISP_SIZE		BIT(29)
+#define RKISP_RX_ERR_ISP_DATA_LOSS	BIT(30)
 
 #define GRP_ID_SENSOR			BIT(0)
 #define GRP_ID_MIPIPHY			BIT(1)
@@ -325,7 +331,31 @@ struct rkisp_device {
 	u8 rawaf_irq_cnt;
 	u8 unite_index;
 	u8 unite_div;
+
+	struct notifier_block csi2_err_nb;
+	bool csi2_err_nb_registered;
+	atomic_t rx_err_flags;
+	atomic_t rx_err_drop_extra;
+	atomic_t rx_corrupt_drop_cnt;
+	atomic_t rx_mipi_err1_cnt;
+	atomic_t rx_mipi_crc_cnt;
+	atomic_t rx_mipi_ecc2_cnt;
+	atomic_t rx_mipi_sync_cnt;
+	atomic_t rx_mipi_ecc1_cnt;
+	atomic_t rx_isp_err_cnt;
+	u32 rx_last_err_mask;
+	u64 rx_stream_start_ns;
 };
+
+extern bool rkisp_rx_corrupt_drop;
+extern unsigned int rkisp_rx_sync_extra_drop;
+extern unsigned int rkisp_rx_err_grace_ms;
+
+void rkisp_rx_guard_reset_frame_state(struct rkisp_device *dev);
+void rkisp_rx_guard_reset_stats(struct rkisp_device *dev);
+void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_err);
+int rkisp_rx_guard_register(struct rkisp_device *dev);
+void rkisp_rx_guard_unregister(struct rkisp_device *dev);
 
 void rkisp_bind_cif_input_sd(struct rkisp_device *dev,
 			     struct v4l2_subdev *sd);

@@ -1160,6 +1160,19 @@ static int isp_show(struct seq_file *p, void *v)
 		   "Interrupt",
 		   dev->isp_isr_cnt,
 		   dev->isp_err_cnt);
+	seq_printf(p,
+		   "%-10s drop:%d extra:%u drops:%d mipi_err1:%d(crc:%d ecc2:%d sync:%d) ecc1_corr:%d isp_err:%d last:0x%08x\n",
+		   "RxGuard",
+		   rkisp_rx_corrupt_drop ? 1 : 0,
+		   rkisp_rx_sync_extra_drop,
+		   atomic_read(&dev->rx_corrupt_drop_cnt),
+		   atomic_read(&dev->rx_mipi_err1_cnt),
+		   atomic_read(&dev->rx_mipi_crc_cnt),
+		   atomic_read(&dev->rx_mipi_ecc2_cnt),
+		   atomic_read(&dev->rx_mipi_sync_cnt),
+		   atomic_read(&dev->rx_mipi_ecc1_cnt),
+		   atomic_read(&dev->rx_isp_err_cnt),
+		   READ_ONCE(dev->rx_last_err_mask));
 
 	if (sensor && sensor->fi.interval.numerator)
 		val = sensor->fi.interval.denominator / sensor->fi.interval.numerator;
@@ -1433,6 +1446,22 @@ static ssize_t rkisp_proc_write(struct file *file,
 	else
 		buf[user_len] = 0;
 	dev_info(dev->dev, "%s cnt:%zu %s\n", __func__, user_len, buf);
+	if (!strcmp(buf, "rx_guard_reset")) {
+		rkisp_rx_guard_reset_stats(dev);
+		goto free_buf;
+	}
+	if (!strncmp(buf, "rx_inject_err=", 14)) {
+		ret = kstrtou32(buf + 14, 16, &val);
+		if (ret) {
+			out = ret;
+			goto free_buf;
+		}
+		rkisp_rx_guard_mark_err(dev, val,
+			!!(val & (RKCIF_CSI2_ERR1_SYNC_MASK |
+				  RKISP_RX_ERR_ISP_SIZE |
+				  RKISP_RX_ERR_ISP_DATA_LOSS)));
+		goto free_buf;
+	}
 	tmp = strstr(buf, "mode=");
 	if (tmp) {
 		tmp += 5;

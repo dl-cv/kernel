@@ -1024,6 +1024,10 @@ static int rkisp_plat_probe(struct platform_device *pdev)
 	rkisp_wait_line = 0;
 	of_property_read_u32(dev->of_node, "wait-line", &rkisp_wait_line);
 
+	ret = rkisp_rx_guard_register(isp_dev);
+	if (ret)
+		v4l2_warn(v4l2_dev, "Failed to register rx_guard:%d\n", ret);
+
 	rkisp_proc_init(isp_dev);
 
 	mutex_lock(&rkisp_dev_mutex);
@@ -1048,6 +1052,7 @@ static int rkisp_plat_remove(struct platform_device *pdev)
 
 	pm_runtime_disable(&pdev->dev);
 
+	rkisp_rx_guard_unregister(isp_dev);
 	rkisp_proc_cleanup(isp_dev);
 	media_device_unregister(&isp_dev->media_dev);
 	v4l2_async_nf_unregister(&isp_dev->notifier);
