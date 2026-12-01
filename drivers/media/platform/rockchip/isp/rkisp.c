@@ -154,6 +154,27 @@ MODULE_PARM_DESC(rx_err_grace_ms,
 		 "Startup grace window (ms) before MIPI rx errors trigger drops");
 EXPORT_SYMBOL_GPL(rkisp_rx_err_grace_ms);
 
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+extern bool imx296_is_fast_trigger_active(void);
+#endif
+#if IS_REACHABLE(CONFIG_VIDEO_AR0521)
+extern bool ar0521_is_fast_trigger_active(void);
+#endif
+
+bool rkisp_rx_single_shot_active(struct rkisp_device *dev)
+{
+	(void)dev;
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+	if (imx296_is_fast_trigger_active())
+		return true;
+#endif
+#if IS_REACHABLE(CONFIG_VIDEO_AR0521)
+	if (ar0521_is_fast_trigger_active())
+		return true;
+#endif
+	return false;
+}
+
 void rkisp_rx_guard_reset_frame_state(struct rkisp_device *dev)
 {
 	if (!dev)
@@ -199,7 +220,9 @@ void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_e
 
 	atomic_or((int)err_mask, &dev->rx_err_flags);
 
-	if (sync_err && rkisp_rx_sync_extra_drop > 0) {
+	if (rkisp_rx_single_shot_active(dev)) {
+		atomic_set(&dev->rx_err_drop_extra, 0);
+	} else if (sync_err && rkisp_rx_sync_extra_drop > 0) {
 		target = (int)rkisp_rx_sync_extra_drop;
 		do {
 			cur = atomic_read(&dev->rx_err_drop_extra);
@@ -340,10 +363,6 @@ static u32 rkisp_imx296_residual_ceiling_us(u32 width, u32 height,
 static void rkisp_config_cmsk(struct rkisp_device *dev);
 static void rkisp_config_aiisp(struct rkisp_device *dev);
 static void rkisp_config_fpn(struct rkisp_device *dev);
-
-#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
-extern bool imx296_is_fast_trigger_active(void);
-#endif
 
 static bool rkisp_imx296_fast_trigger_active(struct rkisp_device *dev)
 {

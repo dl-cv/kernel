@@ -477,6 +477,14 @@ static const char *ar0521_op_mode_name(enum ar0521_op_mode mode)
 	return "free_run";
 }
 
+static atomic_t ar0521_fast_trigger_mode = ATOMIC_INIT(0);
+
+bool ar0521_is_fast_trigger_active(void)
+{
+	return atomic_read(&ar0521_fast_trigger_mode) != 0;
+}
+EXPORT_SYMBOL_GPL(ar0521_is_fast_trigger_active);
+
 static const char *ar0521_sync_mode_name(enum rkmodule_sync_mode mode)
 {
 	switch (mode) {
@@ -2793,6 +2801,8 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 
 	if (!old_streaming) {
 		sensor->pending_mode = new_mode;
+		atomic_set(&ar0521_fast_trigger_mode,
+			   new_mode == AR0521_TRIGGER_ONE_SHOT);
 		ar0521_update_ctrl_visibility_locked(sensor, new_mode);
 		ar0521_update_exposure_range_locked(sensor, new_mode,
 						    sensor->vblank->val);
@@ -2812,6 +2822,8 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 		return ret;
 
 	sensor->pending_mode = new_mode;
+	atomic_set(&ar0521_fast_trigger_mode,
+		   new_mode == AR0521_TRIGGER_ONE_SHOT);
 	ar0521_update_ctrl_visibility_locked(sensor, new_mode);
 
 	ret = ar0521_stream_off_bits(sensor);
@@ -2850,6 +2862,8 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 
 restore:
 	sensor->pending_mode = old_pending;
+	atomic_set(&ar0521_fast_trigger_mode,
+		   old_active == AR0521_TRIGGER_ONE_SHOT);
 	ar0521_update_ctrl_visibility_locked(sensor, old_pending);
 
 	/* Even a failed stream-on write may have reached the sensor. */
@@ -2882,6 +2896,8 @@ restore:
 	sensor->grr_faulted = true;
 	sensor->streaming = false;
 	sensor->active_mode = old_pending;
+	atomic_set(&ar0521_fast_trigger_mode,
+		   sensor->active_mode == AR0521_TRIGGER_ONE_SHOT);
 	ar0521_light_source_set_locked(sensor, false);
 	__v4l2_ctrl_grab(sensor->vflip, 0);
 	__v4l2_ctrl_grab(sensor->hflip, 0);
@@ -2893,6 +2909,8 @@ restore:
 stop_failed:
 	/* Keep the stream PM ref: hardware state is unconfirmed; require stop/start. */
 	sensor->pending_mode = old_pending;
+	atomic_set(&ar0521_fast_trigger_mode,
+		   sensor->active_mode == AR0521_TRIGGER_ONE_SHOT);
 	ar0521_update_ctrl_visibility_locked(sensor, old_pending);
 	sensor->grr_faulted = true;
 	pm_runtime_put(sensor->dev);
@@ -3128,6 +3146,8 @@ static int ar0521_s_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 	ar0521_update_ctrl_visibility_locked(sensor, sensor->pending_mode);
+	atomic_set(&ar0521_fast_trigger_mode,
+		   sensor->pending_mode == AR0521_TRIGGER_ONE_SHOT);
 
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret < 0)
@@ -3186,6 +3206,8 @@ err_pm:
 		}
 	}
 err_standby:
+	atomic_set(&ar0521_fast_trigger_mode,
+		   sensor->active_mode == AR0521_TRIGGER_ONE_SHOT);
 	sensor->grr_faulted = true;
 	sensor->streaming = false;
 	pm_runtime_put_sync(sensor->dev);
@@ -3735,6 +3757,8 @@ static int ar0521_probe(struct i2c_client *client)
 		trigger_mode = AR0521_FREE_RUN;
 	sensor->pending_mode = trigger_mode;
 	sensor->active_mode = trigger_mode;
+	atomic_set(&ar0521_fast_trigger_mode,
+		   trigger_mode == AR0521_TRIGGER_ONE_SHOT);
 
 	endpoint = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0,
 						   FWNODE_GRAPH_ENDPOINT_NEXT);

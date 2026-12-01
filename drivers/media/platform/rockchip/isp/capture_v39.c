@@ -1148,6 +1148,9 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 						  stream->frame_early, sof_ns,
 						  ktime_get_ns());
 				}
+				/* Clear transient rx_err on quarantine frames already discarded. */
+				atomic_set(&dev->rx_err_flags, 0);
+				atomic_set(&dev->rx_err_drop_extra, 0);
 				spin_lock_irqsave(&stream->vbq_lock, lock_flags);
 				list_add_tail(&buf->queue, &stream->buf_queue);
 				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
@@ -1156,11 +1159,15 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		}
 		if (stream->id == RKISP_STREAM_MP) {
 			u32 rx_err = atomic_xchg(&dev->rx_err_flags, 0);
+			bool single_shot = rkisp_rx_single_shot_active(dev);
 			bool drop_extra = false;
+
+			if (single_shot)
+				atomic_set(&dev->rx_err_drop_extra, 0);
 
 			if (rx_err) {
 				WRITE_ONCE(dev->rx_last_err_mask, rx_err);
-			} else if (rkisp_rx_corrupt_drop &&
+			} else if (rkisp_rx_corrupt_drop && !single_shot &&
 				   atomic_add_unless(&dev->rx_err_drop_extra, -1, 0)) {
 				drop_extra = true;
 			}
