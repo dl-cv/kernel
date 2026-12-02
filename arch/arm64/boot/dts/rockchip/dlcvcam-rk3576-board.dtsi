@@ -186,7 +186,7 @@
 
 		#cooling-cells = <2>;
 
-		pwms = <&pwm2_8ch_3 0 500000 0>;
+		pwms = <&pwm2_8ch_3 0 20000000 0>;
 
 		/* Fallback cooling levels: 0%,10%,20%,...,100% for user curve */
 		cooling-levels = <0 25 51 76 102 128 153 178 204 229 255>;
