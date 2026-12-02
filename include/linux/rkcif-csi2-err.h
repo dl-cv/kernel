@@ -15,7 +15,7 @@
 #define RKCIF_CSI2_ERR1_SYNC_MASK	(0x0000000fU | 0x000000f0U | 0x00000f00U)
 #define RKCIF_CSI2_ERR2_WARN_MASK	(0x000000f0U | 0x00000f00U)
 
-#if IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_CIF)
+#if IS_REACHABLE(CONFIG_VIDEO_ROCKCHIP_CIF)
 int rkcif_csi2_register_frame_err_notifier(struct notifier_block *nb);
 int rkcif_csi2_unregister_frame_err_notifier(struct notifier_block *nb);
 #else

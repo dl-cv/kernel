@@ -3757,8 +3757,6 @@ static int ar0521_probe(struct i2c_client *client)
 		trigger_mode = AR0521_FREE_RUN;
 	sensor->pending_mode = trigger_mode;
 	sensor->active_mode = trigger_mode;
-	atomic_set(&ar0521_fast_trigger_mode,
-		   trigger_mode == AR0521_TRIGGER_ONE_SHOT);
 
 	endpoint = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0,
 						   FWNODE_GRAPH_ENDPOINT_NEXT);
@@ -4025,6 +4023,9 @@ static int ar0521_probe(struct i2c_client *client)
 			 "trigger pwm ready: default high pulse=%u us idle-low\n",
 			 sensor->trigger_pulse_us);
 
+	atomic_set(&ar0521_fast_trigger_mode,
+		   sensor->active_mode == AR0521_TRIGGER_ONE_SHOT);
+
 	return 0;
 
 err_frame_notifier:
@@ -4051,6 +4052,8 @@ static void ar0521_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct ar0521 *sensor = to_ar0521(sd);
+
+	atomic_set(&ar0521_fast_trigger_mode, 0);
 
 	if (sensor->sysfs_registered)
 		device_remove_group(&client->dev, &ar0521_attr_group);

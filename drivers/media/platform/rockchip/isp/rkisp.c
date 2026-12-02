@@ -220,7 +220,7 @@ void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_e
 
 	atomic_or((int)err_mask, &dev->rx_err_flags);
 
-	if (rkisp_rx_single_shot_active(dev)) {
+	if (!rkisp_rx_corrupt_drop || rkisp_rx_single_shot_active(dev)) {
 		atomic_set(&dev->rx_err_drop_extra, 0);
 	} else if (sync_err && rkisp_rx_sync_extra_drop > 0) {
 		target = (int)rkisp_rx_sync_extra_drop;

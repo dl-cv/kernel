@@ -1034,6 +1034,19 @@ static int isp_frame_end(struct rkisp_stream *stream, u32 irq)
  * otherwise it will overflow.
  */
 
+static inline void rkisp_rx_guard_drain_late_irq(struct rkisp_device *dev,
+						 struct rkisp_stream *stream,
+						 u32 state)
+{
+	u32 late_err;
+
+	if (state != FRAME_IRQ || stream->id != RKISP_STREAM_MP)
+		return;
+	late_err = atomic_xchg(&dev->rx_err_flags, 0);
+	if (late_err)
+		WRITE_ONCE(dev->rx_last_err_mask, late_err);
+}
+
 static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 {
 	struct rkisp_device *dev = stream->ispdev;
@@ -1060,8 +1073,10 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		 */
 		if (sof_ns && stream->early_done_sof_ns == sof_ns) {
 			spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
-			if (state == FRAME_IRQ)
+			if (state == FRAME_IRQ) {
+				rkisp_rx_guard_drain_late_irq(dev, stream, state);
 				goto end;
+			}
 			return 0;
 		}
 		if (state == FRAME_IRQ && stream->curr_buf)
@@ -1074,8 +1089,10 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 			stream->early_done_sof_ns = sof_ns;
 		spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
 		if ((!stream->frame_early && state == FRAME_WORK) ||
-		    (stream->frame_early && state == FRAME_IRQ))
+		    (stream->frame_early && state == FRAME_IRQ)) {
+			rkisp_rx_guard_drain_late_irq(dev, stream, state);
 			goto end;
+		}
 	} else {
 		spin_lock_irqsave(&stream->vbq_lock, lock_flags);
 		buf = stream->curr_buf;
