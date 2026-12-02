@@ -1034,6 +1034,19 @@ static int isp_frame_end(struct rkisp_stream *stream, u32 irq)
  * otherwise it will overflow.
  */
 
+static inline void rkisp_rx_guard_drain_late_irq(struct rkisp_device *dev,
+						 struct rkisp_stream *stream,
+						 u32 state)
+{
+	u32 late_err;
+
+	if (state != FRAME_IRQ || stream->id != RKISP_STREAM_MP)
+		return;
+	late_err = atomic_xchg(&dev->rx_err_flags, 0);
+	if (late_err)
+		WRITE_ONCE(dev->rx_last_err_mask, late_err);
+}
+
 static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 {
 	struct rkisp_device *dev = stream->ispdev;
@@ -1060,8 +1073,10 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		 */
 		if (sof_ns && stream->early_done_sof_ns == sof_ns) {
 			spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
-			if (state == FRAME_IRQ)
+			if (state == FRAME_IRQ) {
+				rkisp_rx_guard_drain_late_irq(dev, stream, state);
 				goto end;
+			}
 			return 0;
 		}
 		if (state == FRAME_IRQ && stream->curr_buf)
@@ -1074,8 +1089,10 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 			stream->early_done_sof_ns = sof_ns;
 		spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
 		if ((!stream->frame_early && state == FRAME_WORK) ||
-		    (stream->frame_early && state == FRAME_IRQ))
+		    (stream->frame_early && state == FRAME_IRQ)) {
+			rkisp_rx_guard_drain_late_irq(dev, stream, state);
 			goto end;
+		}
 	} else {
 		spin_lock_irqsave(&stream->vbq_lock, lock_flags);
 		buf = stream->curr_buf;
@@ -1148,6 +1165,38 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 						  stream->frame_early, sof_ns,
 						  ktime_get_ns());
 				}
+				/* Clear transient rx_err on quarantine frames already discarded. */
+				atomic_set(&dev->rx_err_flags, 0);
+				atomic_set(&dev->rx_err_drop_extra, 0);
+				spin_lock_irqsave(&stream->vbq_lock, lock_flags);
+				list_add_tail(&buf->queue, &stream->buf_queue);
+				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
+				goto end;
+			}
+		}
+		if (stream->id == RKISP_STREAM_MP) {
+			u32 rx_err = atomic_xchg(&dev->rx_err_flags, 0);
+			bool single_shot = rkisp_rx_single_shot_active(dev);
+			bool drop_extra = false;
+
+			if (single_shot)
+				atomic_set(&dev->rx_err_drop_extra, 0);
+
+			if (rx_err) {
+				WRITE_ONCE(dev->rx_last_err_mask, rx_err);
+			} else if (rkisp_rx_corrupt_drop && !single_shot &&
+				   atomic_add_unless(&dev->rx_err_drop_extra, -1, 0)) {
+				drop_extra = true;
+			}
+
+			if (rkisp_rx_corrupt_drop && (rx_err || drop_extra)) {
+				int total_drops = atomic_inc_return(&dev->rx_corrupt_drop_cnt);
+
+				dev_warn_ratelimited(dev->dev,
+					"rx_guard: drop %s frame err=0x%08x total_drops=%d\n",
+					rx_err ? "corrupt" : "resync",
+					rx_err ? rx_err : READ_ONCE(dev->rx_last_err_mask),
+					total_drops);
 				spin_lock_irqsave(&stream->vbq_lock, lock_flags);
 				list_add_tail(&buf->queue, &stream->buf_queue);
 				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
@@ -1314,6 +1363,8 @@ static void rkisp_stream_stop(struct rkisp_stream *stream)
 		CIF_MI_CTRL_BURST_LEN_LUM_16 |
 		CIF_MI_CTRL_BURST_LEN_CHROM_16;
 	stream->interlaced = false;
+	if (stream->id == RKISP_STREAM_MP)
+		rkisp_rx_guard_reset_frame_state(dev);
 }
 
 /*
@@ -1338,6 +1389,8 @@ static int rkisp_start(struct rkisp_stream *stream)
 
 	stream->streaming = true;
 	stream->skip_frame = 0;
+	if (stream->id == RKISP_STREAM_MP)
+		rkisp_rx_guard_reset_frame_state(stream->ispdev);
 	return 0;
 }
 

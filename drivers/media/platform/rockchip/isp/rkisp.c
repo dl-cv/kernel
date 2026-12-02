@@ -41,6 +41,7 @@
 #include <linux/videodev2.h>
 #include <linux/vmalloc.h>
 #include <linux/kfifo.h>
+#include <linux/ktime.h>
 #include <linux/interrupt.h>
 #include <linux/rk-preisp.h>
 #include <linux/rk-isp21-config.h>
@@ -135,6 +136,158 @@ MODULE_PARM_DESC(n1trace,
 		 "RKISP FT n1trace diagnostics (0=off default, 1=verbose)");
 EXPORT_SYMBOL_GPL(rkisp_n1trace);
 
+bool rkisp_rx_corrupt_drop = true;
+module_param_named(rx_corrupt_drop, rkisp_rx_corrupt_drop, bool, 0644);
+MODULE_PARM_DESC(rx_corrupt_drop,
+		 "Drop MP frames affected by MIPI CSI-2 or ISP rx errors (1=on, 0=off)");
+EXPORT_SYMBOL_GPL(rkisp_rx_corrupt_drop);
+
+unsigned int rkisp_rx_sync_extra_drop = 1;
+module_param_named(rx_sync_extra_drop, rkisp_rx_sync_extra_drop, uint, 0644);
+MODULE_PARM_DESC(rx_sync_extra_drop,
+		 "Extra post-sync-error frames to drop for Bayer resync");
+EXPORT_SYMBOL_GPL(rkisp_rx_sync_extra_drop);
+
+unsigned int rkisp_rx_err_grace_ms = 50;
+module_param_named(rx_err_grace_ms, rkisp_rx_err_grace_ms, uint, 0644);
+MODULE_PARM_DESC(rx_err_grace_ms,
+		 "Startup grace window (ms) before MIPI rx errors trigger drops");
+EXPORT_SYMBOL_GPL(rkisp_rx_err_grace_ms);
+
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+extern bool imx296_is_fast_trigger_active(void);
+#endif
+#if IS_REACHABLE(CONFIG_VIDEO_AR0521)
+extern bool ar0521_is_fast_trigger_active(void);
+#endif
+
+bool rkisp_rx_single_shot_active(struct rkisp_device *dev)
+{
+	(void)dev;
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+	if (imx296_is_fast_trigger_active())
+		return true;
+#endif
+#if IS_REACHABLE(CONFIG_VIDEO_AR0521)
+	if (ar0521_is_fast_trigger_active())
+		return true;
+#endif
+	return false;
+}
+
+void rkisp_rx_guard_reset_frame_state(struct rkisp_device *dev)
+{
+	if (!dev)
+		return;
+	atomic_set(&dev->rx_err_flags, 0);
+	atomic_set(&dev->rx_err_drop_extra, 0);
+	WRITE_ONCE(dev->rx_stream_start_ns, ktime_get_ns());
+}
+
+void rkisp_rx_guard_reset_stats(struct rkisp_device *dev)
+{
+	if (!dev)
+		return;
+	atomic_set(&dev->rx_err_flags, 0);
+	atomic_set(&dev->rx_err_drop_extra, 0);
+	atomic_set(&dev->rx_corrupt_drop_cnt, 0);
+	atomic_set(&dev->rx_mipi_err1_cnt, 0);
+	atomic_set(&dev->rx_mipi_crc_cnt, 0);
+	atomic_set(&dev->rx_mipi_ecc2_cnt, 0);
+	atomic_set(&dev->rx_mipi_sync_cnt, 0);
+	atomic_set(&dev->rx_mipi_ecc1_cnt, 0);
+	atomic_set(&dev->rx_isp_err_cnt, 0);
+	WRITE_ONCE(dev->rx_last_err_mask, 0);
+}
+
+void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_err)
+{
+	int cur, target;
+
+	if (!dev || !err_mask)
+		return;
+
+	if (err_mask & (RKISP_RX_ERR_ISP_SIZE | RKISP_RX_ERR_ISP_DATA_LOSS))
+		atomic_inc(&dev->rx_isp_err_cnt);
+	if (err_mask & RKCIF_CSI2_ERR1_FATAL_MASK)
+		atomic_inc(&dev->rx_mipi_err1_cnt);
+	if (err_mask & 0x0f000000U)
+		atomic_inc(&dev->rx_mipi_crc_cnt);
+	if (err_mask & 0x10000000U)
+		atomic_inc(&dev->rx_mipi_ecc2_cnt);
+	if (err_mask & RKCIF_CSI2_ERR1_SYNC_MASK)
+		atomic_inc(&dev->rx_mipi_sync_cnt);
+
+	atomic_or((int)err_mask, &dev->rx_err_flags);
+
+	if (!rkisp_rx_corrupt_drop || rkisp_rx_single_shot_active(dev)) {
+		atomic_set(&dev->rx_err_drop_extra, 0);
+	} else if (sync_err && rkisp_rx_sync_extra_drop > 0) {
+		target = (int)rkisp_rx_sync_extra_drop;
+		do {
+			cur = atomic_read(&dev->rx_err_drop_extra);
+			if (cur >= target)
+				break;
+		} while (atomic_cmpxchg(&dev->rx_err_drop_extra, cur, target) != cur);
+	}
+}
+
+static int rkisp_csi2_frame_err_notifier(struct notifier_block *nb,
+					 unsigned long action, void *data)
+{
+	struct rkisp_device *dev = container_of(nb, struct rkisp_device, csi2_err_nb);
+	u32 err_mask = (u32)action;
+	u64 start_ns, now_ns;
+
+	if (!(READ_ONCE(dev->isp_state) & ISP_START))
+		return NOTIFY_OK;
+
+	if (err_mask & RKCIF_CSI2_FRAME_ERR2_FLAG) {
+		if (err_mask & 0x00000f00U)
+			atomic_inc(&dev->rx_mipi_ecc1_cnt);
+		return NOTIFY_OK;
+	}
+
+	if (rkisp_rx_err_grace_ms > 0) {
+		start_ns = READ_ONCE(dev->rx_stream_start_ns);
+		now_ns = ktime_get_ns();
+		if (start_ns && now_ns >= start_ns &&
+		    (now_ns - start_ns) < (u64)rkisp_rx_err_grace_ms * NSEC_PER_MSEC)
+			return NOTIFY_OK;
+	}
+
+	err_mask &= RKCIF_CSI2_ERR1_FATAL_MASK;
+	if (err_mask)
+		rkisp_rx_guard_mark_err(dev, err_mask,
+			!!(err_mask & RKCIF_CSI2_ERR1_SYNC_MASK));
+
+	return NOTIFY_OK;
+}
+
+int rkisp_rx_guard_register(struct rkisp_device *dev)
+{
+	int ret;
+
+	if (!dev || dev->csi2_err_nb_registered)
+		return 0;
+
+	rkisp_rx_guard_reset_stats(dev);
+	dev->csi2_err_nb.notifier_call = rkisp_csi2_frame_err_notifier;
+	ret = rkcif_csi2_register_frame_err_notifier(&dev->csi2_err_nb);
+	if (!ret)
+		dev->csi2_err_nb_registered = true;
+	return ret;
+}
+
+void rkisp_rx_guard_unregister(struct rkisp_device *dev)
+{
+	if (!dev || !dev->csi2_err_nb_registered)
+		return;
+
+	rkcif_csi2_unregister_frame_err_notifier(&dev->csi2_err_nb);
+	dev->csi2_err_nb_registered = false;
+}
+
 static u32 rkisp_imx296_residual_ceiling_us(u32 width, u32 height,
 					    u32 wait_line)
 {
@@ -210,10 +363,6 @@ static u32 rkisp_imx296_residual_ceiling_us(u32 width, u32 height,
 static void rkisp_config_cmsk(struct rkisp_device *dev);
 static void rkisp_config_aiisp(struct rkisp_device *dev);
 static void rkisp_config_fpn(struct rkisp_device *dev);
-
-#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
-extern bool imx296_is_fast_trigger_active(void);
-#endif
 
 static bool rkisp_imx296_fast_trigger_active(struct rkisp_device *dev)
 {
@@ -5210,7 +5359,10 @@ vs_skip:
 	}
 
 	if ((isp_mis & (CIF_ISP_DATA_LOSS | CIF_ISP_PIC_SIZE_ERROR))) {
+		u32 isp_rx_mask = 0;
+
 		if ((isp_mis & CIF_ISP_PIC_SIZE_ERROR)) {
+			isp_rx_mask |= RKISP_RX_ERR_ISP_SIZE;
 			/* Clear pic_size_error */
 			writel(CIF_ISP_PIC_SIZE_ERROR, base + CIF_ISP_ICR);
 			isp_err = readl(base + CIF_ISP_ERR);
@@ -5220,11 +5372,15 @@ vs_skip:
 		}
 
 		if ((isp_mis & CIF_ISP_DATA_LOSS)) {
+			isp_rx_mask |= RKISP_RX_ERR_ISP_DATA_LOSS;
 			/* Clear data_loss */
 			writel(CIF_ISP_DATA_LOSS, base + CIF_ISP_ICR);
 			v4l2_err(&dev->v4l2_dev, "CIF_ISP_DATA_LOSS\n");
 			writel(CIF_ISP_DATA_LOSS, base + CIF_ISP_ICR);
 		}
+
+		if (isp_rx_mask)
+			rkisp_rx_guard_mark_err(dev, isp_rx_mask, true);
 
 		if (dev->isp_err_cnt++ > RKISP_CONTI_ERR_MAX) {
 			if (!(dev->isp_state & ISP_ERROR)) {

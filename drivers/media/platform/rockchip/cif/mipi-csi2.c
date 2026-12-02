@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/rk-camera-module.h>
+#include <linux/rkcif-csi2-err.h>
 #include <media/v4l2-ioctl.h>
 #include "mipi-csi2.h"
 #include <linux/regulator/consumer.h>
@@ -29,6 +30,7 @@ MODULE_PARM_DESC(debug_csi2, "Debug level (0-1)");
 #define read_csihost_reg(base, addr) readl((addr) + (base))
 
 static ATOMIC_NOTIFIER_HEAD(g_csi_host_chain);
+static ATOMIC_NOTIFIER_HEAD(g_csi_frame_err_chain);
 
 int rkcif_csi2_register_notifier(struct notifier_block *nb)
 {
@@ -39,6 +41,18 @@ int rkcif_csi2_unregister_notifier(struct notifier_block *nb)
 {
 	return atomic_notifier_chain_unregister(&g_csi_host_chain, nb);
 }
+
+int rkcif_csi2_register_frame_err_notifier(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_register(&g_csi_frame_err_chain, nb);
+}
+EXPORT_SYMBOL_GPL(rkcif_csi2_register_frame_err_notifier);
+
+int rkcif_csi2_unregister_frame_err_notifier(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&g_csi_frame_err_chain, nb);
+}
+EXPORT_SYMBOL_GPL(rkcif_csi2_unregister_frame_err_notifier);
 
 static inline struct csi2_dev *sd_to_dev(struct v4l2_subdev *sdev)
 {
@@ -921,6 +935,15 @@ static irqreturn_t rk_csirx_irq1_handler(int irq, void *ctx)
 
 		pr_err("(0x%x)MIPI_CSI2 ERR1:0x%x %s\n", (u32)csi2_hw->res->start, val, err_str);
 
+		if (val & RKCIF_CSI2_ERR1_FATAL_MASK) {
+			u32 csi_idx = (csi2->csi_info.csi_num > 0) ?
+				csi2->csi_info.csi_idx[csi2->csi_info.csi_num - 1] : 0;
+
+			atomic_notifier_call_chain(&g_csi_frame_err_chain,
+						   val & RKCIF_CSI2_ERR1_FATAL_MASK,
+						   &csi_idx);
+		}
+
 		if (is_add_cnt) {
 			csi2->err_list[RK_CSI2_ERR_ALL].cnt++;
 			err_stat = ((csi2->err_list[RK_CSI2_ERR_FS_FE_MIS].cnt & 0xff) << 8) |
@@ -978,6 +1001,20 @@ static irqreturn_t rk_csirx_irq2_handler(int irq, void *ctx)
 		}
 
 		pr_err("(0x%x)MIPI_CSI2 ERR2:0x%x %s\n", (u32)csi2_hw->res->start, val, err_str);
+
+		if (val & RKCIF_CSI2_ERR2_WARN_MASK) {
+			struct csi2_dev *csi2 = csi2_hw->csi2;
+
+			if (csi2) {
+				u32 csi_idx = (csi2->csi_info.csi_num > 0) ?
+					csi2->csi_info.csi_idx[csi2->csi_info.csi_num - 1] : 0;
+
+				atomic_notifier_call_chain(&g_csi_frame_err_chain,
+					RKCIF_CSI2_FRAME_ERR2_FLAG |
+					(val & RKCIF_CSI2_ERR2_WARN_MASK),
+					&csi_idx);
+			}
+		}
 	}
 
 	return IRQ_HANDLED;
