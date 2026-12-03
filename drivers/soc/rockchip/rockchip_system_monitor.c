@@ -78,6 +78,8 @@ struct system_monitor {
 	struct delayed_work thermal_work;
 	struct temp_freq_table *temp_ddr_ref_mode;
 	int last_temp;
+	int last_notify_temp;
+	bool last_notify_valid;
 	int offline_cpus_temp;
 	int temp_hysteresis;
 	unsigned int delay;
@@ -1626,12 +1628,17 @@ static void rockchip_system_monitor_thermal_update(void)
 
 	dev_dbg(system_monitor->dev, "temperature=%d\n", temp);
 
+	if (!system_monitor->last_notify_valid ||
+	    temp != system_monitor->last_notify_temp) {
+		system_monitor->last_notify_temp = temp;
+		system_monitor->last_notify_valid = true;
+		rockchip_system_monitor_temp_notify(temp);
+	}
+
 	if (temp < system_monitor->last_temp &&
 	    system_monitor->last_temp - temp <= 2000)
 		goto out;
 	system_monitor->last_temp = temp;
-
-	rockchip_system_monitor_temp_notify(temp);
 
 	down_read(&mdev_list_sem);
 	list_for_each_entry(info, &monitor_dev_list, node)

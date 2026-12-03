@@ -25,6 +25,8 @@
 #define MAX_PWM 255
 #define PWM_FAN_PROFILE_COUNT 10
 #define FAN_CURVE_MAX_POINTS 32
+#define FAN_CURVE_MAX_HYSTERESIS_MC 10000
+#define FAN_CURVE_DEFAULT_HYSTERESIS_MC 2000
 
 /* User-space supplied temperature -> fan speed percent curve point.
  * Temp is in millidegree Celsius to match thermal notifier data.
@@ -140,6 +142,11 @@ struct pwm_fan_ctx {
 	int user_curve_count;
 	bool user_curve_enabled;
 	unsigned int user_curve_prev_mode;
+	int user_curve_hysteresis;
+	int user_curve_ref_temp;
+	bool user_curve_ref_valid;
+	int profile_ref_temp;
+	bool profile_ref_valid;
 };
 
 /* This handler assumes self resetting edge triggered interrupt. */
@@ -282,11 +289,14 @@ static ssize_t manual_mode_store(struct device *dev,
 	 * Restore automatic thermal control immediately when leaving manual mode
 	 * so userspace does not need to wait for the next temp notification.
 	 */
-	if (old_manual_mode && !ctx->manual_mode &&
-	    ctx->thermal_notifier_is_ok && ctx->last_temp_valid) {
-		ret = pwm_fan_apply_temp(ctx, ctx->last_temp);
-		if (ret)
-			return ret;
+	if (old_manual_mode && !ctx->manual_mode) {
+		ctx->user_curve_ref_valid = false;
+		ctx->profile_ref_valid = false;
+		if (ctx->thermal_notifier_is_ok && ctx->last_temp_valid) {
+			ret = pwm_fan_apply_temp(ctx, ctx->last_temp);
+			if (ret)
+				return ret;
+		}
 	}
 
 	return count;
@@ -451,6 +461,8 @@ static ssize_t fan_curve_store(struct device *dev,
 	if (ret)
 		return ret;
 
+	ctx->user_curve_ref_valid = false;
+
 	/* Re-apply immediately if we have a recent temperature */
 	if (ctx->user_curve_enabled && ctx->thermal_notifier_is_ok &&
 	    ctx->last_temp_valid && !ctx->manual_mode) {
@@ -493,6 +505,7 @@ static ssize_t fan_curve_enable_store(struct device *dev,
 			return -EINVAL;
 		ctx->user_curve_prev_mode = ctx->mode;
 		ctx->user_curve_enabled = true;
+		ctx->user_curve_ref_valid = false;
 		ctx->pwm_fan_cooling_levels = ctx->base_pwm_fan_cooling_levels;
 		ctx->pwm_fan_max_state = ctx->base_pwm_fan_max_state;
 	} else {
@@ -514,6 +527,44 @@ static ssize_t fan_curve_enable_store(struct device *dev,
 
 static DEVICE_ATTR_RW(fan_curve_enable);
 
+static ssize_t fan_curve_hysteresis_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%d\n", ctx->user_curve_hysteresis);
+}
+
+static ssize_t fan_curve_hysteresis_store(struct device *dev,
+					  struct device_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
+	unsigned long val;
+	int ret;
+
+	if (!ctx->mode_control_supported)
+		return -EOPNOTSUPP;
+
+	if (kstrtoul(buf, 10, &val) || val > FAN_CURVE_MAX_HYSTERESIS_MC)
+		return -EINVAL;
+
+	ctx->user_curve_hysteresis = (int)val;
+	ctx->user_curve_ref_valid = false;
+
+	if (ctx->user_curve_enabled && ctx->thermal_notifier_is_ok &&
+	    ctx->last_temp_valid && !ctx->manual_mode) {
+		ret = pwm_fan_apply_temp(ctx, ctx->last_temp);
+		if (ret)
+			return ret;
+	}
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(fan_curve_hysteresis);
+
 static SENSOR_DEVICE_ATTR_RW(pwm1, pwm, 0);
 static SENSOR_DEVICE_ATTR_RO(fan1_input, rpm, 0);
 
@@ -526,6 +577,7 @@ static struct attribute *pwm_fan_attrs[] = {
 	&dev_attr_fan_mode_names.attr,
 	&dev_attr_fan_curve.attr,
 	&dev_attr_fan_curve_enable.attr,
+	&dev_attr_fan_curve_hysteresis.attr,
 	NULL,
 };
 
@@ -545,7 +597,8 @@ static umode_t pwm_fan_attrs_visible(struct kobject *kobj, struct attribute *a,
 	     a == &dev_attr_fan_mode_name.attr ||
 	     a == &dev_attr_fan_mode_names.attr ||
 	     a == &dev_attr_fan_curve.attr ||
-	     a == &dev_attr_fan_curve_enable.attr) &&
+	     a == &dev_attr_fan_curve_enable.attr ||
+	     a == &dev_attr_fan_curve_hysteresis.attr) &&
 	    !ctx->mode_control_supported)
 		return 0;
 
@@ -889,12 +942,25 @@ static int pwm_fan_apply_temp(struct pwm_fan_ctx *ctx, int temp)
 	int state, ret, pwm;
 
 	if (ctx->user_curve_enabled && ctx->user_curve_count >= 2) {
-		pwm = pwm_fan_curve_to_pwm(ctx, temp);
-		if (pwm == ctx->pwm_value)
+		if (ctx->user_curve_ref_valid &&
+		    ctx->user_curve_hysteresis > 0 &&
+		    temp < ctx->user_curve_ref_temp &&
+		    ctx->user_curve_ref_temp - temp < ctx->user_curve_hysteresis)
 			return 0;
+
+		pwm = pwm_fan_curve_to_pwm(ctx, temp);
+		if (pwm == ctx->pwm_value) {
+			if (!ctx->user_curve_ref_valid) {
+				ctx->user_curve_ref_temp = temp;
+				ctx->user_curve_ref_valid = true;
+			}
+			return 0;
+		}
 		ret = __set_pwm(ctx, pwm);
 		if (ret)
 			return ret;
+		ctx->user_curve_ref_temp = temp;
+		ctx->user_curve_ref_valid = true;
 		pwm_fan_update_state(ctx, pwm);
 		return 0;
 	}
@@ -902,13 +968,25 @@ static int pwm_fan_apply_temp(struct pwm_fan_ctx *ctx, int temp)
 	state = pwm_fan_temp_to_state(ctx, temp);
 	if (state > ctx->pwm_fan_max_state)
 		state = ctx->pwm_fan_max_state;
-	if (state == ctx->pwm_fan_state)
+	if (state == ctx->pwm_fan_state) {
+		if (!ctx->profile_ref_valid) {
+			ctx->profile_ref_temp = temp;
+			ctx->profile_ref_valid = true;
+		}
+		return 0;
+	}
+
+	if (state < ctx->pwm_fan_state && ctx->profile_ref_valid &&
+	    temp < ctx->profile_ref_temp &&
+	    ctx->profile_ref_temp - temp <= 2000)
 		return 0;
 
 	ret = __set_pwm(ctx, ctx->pwm_fan_cooling_levels[state]);
 	if (ret)
 		return ret;
 
+	ctx->profile_ref_temp = temp;
+	ctx->profile_ref_valid = true;
 	ctx->pwm_fan_state = state;
 
 	return 0;
@@ -928,6 +1006,7 @@ static int pwm_fan_switch_mode(struct pwm_fan_ctx *ctx, unsigned int mode,
 
 	ctx->mode = mode;
 	ctx->user_curve_enabled = false;
+	ctx->profile_ref_valid = false;
 	ctx->pwm_fan_cooling_levels = profile->cooling_levels;
 	ctx->pwm_fan_max_state = profile->max_state;
 	ctx->thermal_trips = profile->thermal_trips;
@@ -984,6 +1063,7 @@ static int pwm_fan_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&ctx->lock);
+	ctx->user_curve_hysteresis = FAN_CURVE_DEFAULT_HYSTERESIS_MC;
 
 	ctx->pwm = devm_pwm_get(dev, NULL);
 	if (IS_ERR(ctx->pwm))
