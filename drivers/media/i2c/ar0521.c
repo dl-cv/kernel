@@ -880,6 +880,34 @@ static int ar0521_config_grr_seq_trigger_locked(struct ar0521 *sensor)
 				  mask, val);
 }
 
+static u32 ar0521_align_vblank_even(u32 vblank)
+{
+	if (vblank <= AR0521_HEIGHT_BLANKING_MIN)
+		return AR0521_HEIGHT_BLANKING_MIN;
+	return AR0521_HEIGHT_BLANKING_MIN +
+	       (((vblank - AR0521_HEIGHT_BLANKING_MIN) / 2U) * 2U);
+}
+
+static void ar0521_update_vblank_range_locked(struct ar0521 *sensor)
+{
+	u32 raw_max;
+	u32 max_vblank;
+	u32 def_vblank;
+
+	if (!sensor->vblank)
+		return;
+
+	raw_max = AR0521_TOTAL_HEIGHT_MAX > sensor->format.height ?
+		  AR0521_TOTAL_HEIGHT_MAX - sensor->format.height :
+		  AR0521_HEIGHT_BLANKING_MIN;
+	max_vblank = ar0521_align_vblank_even(raw_max);
+	def_vblank = ar0521_align_vblank_even(
+		clamp_val(AR0521_HEIGHT_BLANKING_DEFAULT,
+			  AR0521_HEIGHT_BLANKING_MIN, max_vblank));
+	__v4l2_ctrl_modify_range(sensor->vblank, AR0521_HEIGHT_BLANKING_MIN,
+				 max_vblank, 2, def_vblank);
+}
+
 static void ar0521_update_exposure_range_locked(struct ar0521 *sensor,
 						enum ar0521_op_mode mode,
 						u32 vblank)
@@ -1091,13 +1119,12 @@ static int ar0521_apply_vblank_locked(struct ar0521 *sensor, u32 vblank)
 				total_height);
 }
 
-static int ar0521_apply_exposure_locked(struct ar0521 *sensor,
-					enum ar0521_op_mode mode,
-					u32 exposure_us)
+static int ar0521_apply_exposure_for_vblank_locked(struct ar0521 *sensor,
+						   enum ar0521_op_mode mode,
+						   u32 vblank,
+						   u32 exposure_us)
 {
-	u32 frame_lines = sensor->format.height +
-			  (sensor->vblank ? sensor->vblank->val :
-					    AR0521_HEIGHT_BLANKING_MIN);
+	u32 frame_lines = sensor->format.height + vblank;
 	u32 lines, min_fll, max_lines;
 	bool grr_trigger = mode == AR0521_TRIGGER_ONE_SHOT &&
 			   sensor->grr_rearm;
@@ -1128,6 +1155,17 @@ static int ar0521_apply_exposure_locked(struct ar0521 *sensor,
 
 	return ar0521_write_reg(sensor, AR0521_REG_COARSE_INTEGRATION_TIME,
 				lines);
+}
+
+static int ar0521_apply_exposure_locked(struct ar0521 *sensor,
+					enum ar0521_op_mode mode,
+					u32 exposure_us)
+{
+	u32 vblank = sensor->vblank ? sensor->vblank->val :
+				      AR0521_HEIGHT_BLANKING_MIN;
+
+	return ar0521_apply_exposure_for_vblank_locked(sensor, mode, vblank,
+							exposure_us);
 }
 
 static int ar0521_stream_bit(struct ar0521 *sensor, bool on)
@@ -2407,12 +2445,12 @@ static int ar0521_ctrls_init(struct ar0521 *sensor)
 
 	ar0521_setup_hblank(sensor, AR0521_WIDTH_MAX);
 
-	sensor->vblank = v4l2_ctrl_new_std(handler, &ar0521_ctrl_ops,
-					   V4L2_CID_VBLANK,
-					   AR0521_HEIGHT_BLANKING_MIN,
-					   AR0521_TOTAL_HEIGHT_MAX -
-					   AR0521_HEIGHT_MAX, 2,
-					   AR0521_HEIGHT_BLANKING_DEFAULT);
+	sensor->vblank = v4l2_ctrl_new_std(
+		handler, &ar0521_ctrl_ops, V4L2_CID_VBLANK,
+		AR0521_HEIGHT_BLANKING_MIN,
+		ar0521_align_vblank_even(AR0521_TOTAL_HEIGHT_MAX -
+					 AR0521_HEIGHT_MAX),
+		2, AR0521_HEIGHT_BLANKING_DEFAULT);
 
 	sensor->link_freq = v4l2_ctrl_new_int_menu(handler, NULL,
 						   V4L2_CID_LINK_FREQ,
@@ -3069,7 +3107,8 @@ static int ar0521_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = ar0521_apply_vblank_locked(sensor, ctrl->val);
 		if (ret)
 			break;
-		ret = ar0521_apply_exposure_locked(sensor, mode, sensor->exposure->val);
+		ret = ar0521_apply_exposure_for_vblank_locked(
+			sensor, mode, ctrl->val, sensor->exposure->val);
 		break;
 	case V4L2_CID_HFLIP:
 	case V4L2_CID_VFLIP:
@@ -3490,6 +3529,7 @@ static int ar0521_set_format(struct v4l2_subdev *sd,
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		ar0521_setup_hblank(sensor, format->width);
+		ar0521_update_vblank_range_locked(sensor);
 		ar0521_update_exposure_range_locked(sensor,
 						    ar0521_ctrl_mode_locked(sensor),
 						    sensor->vblank->val);
@@ -3562,6 +3602,7 @@ static int ar0521_set_selection(struct v4l2_subdev *sd,
 
 	if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		ar0521_setup_hblank(sensor, format->width);
+		ar0521_update_vblank_range_locked(sensor);
 		ar0521_update_exposure_range_locked(sensor,
 						    ar0521_ctrl_mode_locked(sensor),
 						    sensor->vblank->val);
