@@ -13,6 +13,8 @@
 #   ./build_bootimg.sh --no-bump        # 不自动更新 DLCVCAM_BUILD_VERSION
 #   ./build_bootimg.sh -j4              # 指定并行度
 #   ./build_bootimg.sh --clean-config   # 删除 .config 后走初次配置
+#   ./build_bootimg.sh --wheel-version 2026.12.3.0  # 指定 dlcvcam-kernel wheel 版本
+#   ./build_bootimg.sh --no-wheel       # 仅生成 boot.img，跳过 wheel 打包
 
 set -euo pipefail
 
@@ -31,6 +33,8 @@ JOBS="$(nproc 2>/dev/null || echo 8)"
 FORCE_CONFIG=0
 NO_BUMP=0
 CLEAN_CONFIG=0
+NO_WHEEL=0
+WHEEL_VERSION=""
 
 log()  { printf '\033[1;34m[%s]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*"; }
 ok()   { printf '\033[1;32m[%s]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*"; }
@@ -48,6 +52,11 @@ while [[ $# -gt 0 ]]; do
 		--force-config) FORCE_CONFIG=1; shift ;;
 		--clean-config) CLEAN_CONFIG=1; shift ;;
 		--no-bump) NO_BUMP=1; shift ;;
+		--no-wheel) NO_WHEEL=1; shift ;;
+		--wheel-version)
+			WHEEL_VERSION="${2:?--wheel-version 需要版本号}"
+			shift 2
+			;;
 		-j*)
 			if [[ "$1" == "-j" ]]; then
 				JOBS="${2:?-j 需要并行数}"
@@ -233,6 +242,7 @@ is_worktree_dirty_except_build_version() {
 			arch/arm64/boot/Image|arch/arm64/boot/Image.lz4) continue ;;
 			.config|.config.old) continue ;;
 			bad_packages|bad_packages/*) continue ;;
+			dist|dist/*|*.whl) continue ;;
 		esac
 		return 0
 	done < <(git status --porcelain --untracked-files=no 2>/dev/null || true)
@@ -289,6 +299,16 @@ package_named_images() {
 	# 根目录 boot.img 保留兼容入口（与统一交付镜像内容一致）。
 	write_bootimg_sha256_sidecar "boot.img"
 
+	wheel_out=""
+	if [[ "${NO_WHEEL}" -eq 0 ]]; then
+		log "打包 dlcvcam-kernel wheel..."
+		local wheel_args=(--image "${out_name}" --git-commit "${short_sha}" --output-dir "${SCRIPT_DIR}/dist")
+		if [[ -n "${WHEEL_VERSION}" ]]; then
+			wheel_args+=(--version "${WHEEL_VERSION}")
+		fi
+		wheel_out="$(python3 "${SCRIPT_DIR}/scripts/dlcvcam_build_kernel_wheel.py" "${wheel_args[@]}")"
+	fi
+
 	kernelrelease="$(make -s ARCH="${ARCH}" kernelrelease 2>/dev/null || true)"
 	build_id="$(make -s ARCH="${ARCH}" dlcvcam-build-version 2>/dev/null || echo "${BUILD_VERSION_FILE}")"
 	git_desc="$(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD))"
@@ -301,6 +321,9 @@ package_named_images() {
 	echo "  boot.img        : ${out_name}  (同时兼容 IMX296 与 AR0521)"
 	echo "  交付镜像        : ${out_name}  ($(ls -lh "${out_name}" | awk '{print $5}'))"
 	echo "  整包校验        : ${out_name}.sha256"
+	if [[ -n "${wheel_out}" ]]; then
+		echo "  内核升级包      : ${wheel_out}  ($(ls -lh "${wheel_out}" | awk '{print $5}'))"
+	fi
 	echo
 	echo "烧录前在板卡上校验（不验签，仅 hash）："
 	echo "  python3 scripts/dlcvcam_verify_bootimg.py verify ${out_name} --require-sidecar"

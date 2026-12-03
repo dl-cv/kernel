@@ -268,7 +268,18 @@ python3 scripts/dlcvcam_verify_bootimg.py verify /tmp/boot-rk3576-....img
 python3 scripts/dlcvcam_verify_bootimg.py gen-sidecar boot-rk3576-....img
 ```
 
-下一步：校验通过后，用第 3 节的 RKDevTool 或 `rkdeveloptool` 烧录（或经 **CamOS Admin** 内核升级面板）。
+下一步：校验通过后，用第 3 节的 RKDevTool 或 `rkdeveloptool` 烧录，或通过 `dlcvcam-kernel` 软件包经 **CamOS Admin** 在线或离线升级：
+
+```bash
+# ./build_bootimg.sh 默认在 dist/ 自动生成 dlcvcam-kernel wheel；
+# 也可单独对已有镜像打包并校验：
+python3 scripts/dlcvcam_build_kernel_wheel.py \
+  --image boot-rk3576-6.1.99-2026120101-287f61ae.img \
+  --version 2026.12.1.0 \
+  --output-dir dist
+
+python3 scripts/dlcvcam_build_kernel_wheel.py --verify dist/dlcvcam_kernel-*.whl
+```
 
 ### 4.5 防砖与 recovery（外链，本仓不提供脚本）
 
