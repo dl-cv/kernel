@@ -147,6 +147,7 @@
  * 常用对应关系：60fps->37, 50fps->262, 30fps->1162, 25fps->1612, 15fps->3412
  */
 #define IMX296_HMAX_DEFAULT			1100U
+#define IMX296_VBLANK_MIN			30U
 #define IMX296_VBLANK_DEFAULT			1162U
 /*
  * Fast Trigger does not use the 30 fps free-run blanking budget. Sony's
@@ -1243,17 +1244,24 @@ static int imx296_apply_vblank_locked(struct imx296 *sensor, u32 vblank)
 	return imx296_write(sensor, IMX296_VMAX, format->height + vblank, NULL);
 }
 
-static int imx296_apply_exposure_locked(struct imx296 *sensor, u32 exposure_us)
+static int imx296_apply_exposure_for_vblank_locked(struct imx296 *sensor,
+						   u32 vblank,
+						   u32 exposure_us)
 {
-	u32 frame_lines;
-	u32 exposure_lines;
-
-	frame_lines = imx296_frame_lines_locked(sensor, IMX296_FREE_RUN);
-	exposure_lines = imx296_exposure_us_to_lines_locked(sensor, exposure_us,
-							    frame_lines);
+	u32 frame_lines = sensor->format.height + vblank;
+	u32 exposure_lines = imx296_exposure_us_to_lines_locked(
+		sensor, exposure_us, frame_lines);
 
 	return imx296_write(sensor, IMX296_SHS1,
 			    frame_lines - exposure_lines, NULL);
+}
+
+static int imx296_apply_exposure_locked(struct imx296 *sensor, u32 exposure_us)
+{
+	u32 vblank = sensor->vblank ? sensor->vblank->val : IMX296_VBLANK_DEFAULT;
+
+	return imx296_apply_exposure_for_vblank_locked(sensor, vblank,
+							exposure_us);
 }
 
 static void imx296_disable_trigger_outputs_locked(struct imx296 *sensor, int *err)
@@ -1277,6 +1285,24 @@ static void imx296_update_ctrl_visibility_locked(struct imx296 *sensor,
 	if (sensor->vblank)
 		v4l2_ctrl_activate(sensor->vblank,
 				   mode == IMX296_FREE_RUN);
+}
+
+static void imx296_update_vblank_range_locked(struct imx296 *sensor)
+{
+	u32 max_vblank;
+	u32 def_vblank;
+
+	if (!sensor->vblank)
+		return;
+
+	max_vblank = 1048575U > sensor->format.height ?
+		     1048575U - sensor->format.height : IMX296_VBLANK_MIN;
+	if (max_vblank < IMX296_VBLANK_MIN)
+		max_vblank = IMX296_VBLANK_MIN;
+	def_vblank = clamp_val(IMX296_VBLANK_DEFAULT, IMX296_VBLANK_MIN,
+			       max_vblank);
+	__v4l2_ctrl_modify_range(sensor->vblank, IMX296_VBLANK_MIN,
+				 max_vblank, 1, def_vblank);
 }
 
 static void imx296_update_free_run_exposure_range_locked(struct imx296 *sensor,
@@ -1361,7 +1387,7 @@ static int imx296_ctrls_init(struct imx296 *sensor)
 
 	sensor->vblank = v4l2_ctrl_new_std(handler, &imx296_ctrl_ops,
 					   V4L2_CID_VBLANK,
-					   IMX296_VBLANK_DEFAULT,
+					   IMX296_VBLANK_MIN,
 					   IMX296_VBLANK_MAX, 1,
 					   IMX296_VBLANK_DEFAULT);
 
@@ -1834,8 +1860,22 @@ static int imx296_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 
 	case V4L2_CID_VBLANK:
-		if (sensor->active_mode == IMX296_FREE_RUN)
-			ret = imx296_apply_vblank_locked(sensor, ctrl->val);
+		if (sensor->active_mode == IMX296_FREE_RUN) {
+			int hold_ret;
+
+			ret = imx296_write(sensor, IMX296_CTRL08,
+					   IMX296_CTRL08_REGHOLD, NULL);
+			if (!ret)
+				ret = imx296_apply_vblank_locked(sensor,
+								 ctrl->val);
+			if (!ret && sensor->exposure)
+				ret = imx296_apply_exposure_for_vblank_locked(
+					sensor, ctrl->val,
+					sensor->exposure->val);
+			hold_ret = imx296_write(sensor, IMX296_CTRL08, 0, NULL);
+			if (!ret)
+				ret = hold_ret;
+		}
 		break;
 
 	case V4L2_CID_HFLIP:
@@ -2215,6 +2255,7 @@ static int imx296_set_format(struct v4l2_subdev *sd,
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		imx296_setup_hblank(sensor, format->width);
+		imx296_update_vblank_range_locked(sensor);
 		imx296_update_free_run_exposure_range_locked(sensor,
 							    sensor->vblank->val);
 	}
@@ -2300,6 +2341,7 @@ static int imx296_set_selection(struct v4l2_subdev *sd,
 
 	if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
 		imx296_setup_hblank(sensor, format->width);
+		imx296_update_vblank_range_locked(sensor);
 		imx296_update_free_run_exposure_range_locked(sensor,
 							    sensor->vblank->val);
 	}
