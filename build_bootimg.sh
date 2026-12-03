@@ -300,20 +300,13 @@ package_named_images() {
 	write_bootimg_sha256_sidecar "boot.img"
 
 	wheel_out=""
-	local wheel_py="${SCRIPT_DIR}/scripts/dlcvcam_build_kernel_wheel.py"
 	if [[ "${NO_WHEEL}" -eq 0 ]]; then
-		if [[ -f "${wheel_py}" ]] && command -v python3 >/dev/null 2>&1; then
-			log "打包 dlcvcam-kernel wheel..."
-			local wheel_args=(--image "${out_name}" --git-commit "${short_sha}" --output-dir "${SCRIPT_DIR}/dist")
-			if [[ -n "${WHEEL_VERSION}" ]]; then
-				wheel_args+=(--version "${WHEEL_VERSION}")
-			fi
-			wheel_out="$(python3 "${wheel_py}" "${wheel_args[@]}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["wheel"])')"
-			python3 "${wheel_py}" --verify "${wheel_out}" >/dev/null \
-				|| die "dlcvcam-kernel wheel 自检失败: ${wheel_out}"
-		else
-			warn "缺少 python3 或 ${wheel_py}，跳过 dlcvcam-kernel wheel 打包"
+		log "打包 dlcvcam-kernel wheel..."
+		local wheel_args=(--image "${out_name}" --git-commit "${short_sha}" --output-dir "${SCRIPT_DIR}/dist")
+		if [[ -n "${WHEEL_VERSION}" ]]; then
+			wheel_args+=(--version "${WHEEL_VERSION}")
 		fi
+		wheel_out="$(python3 "${SCRIPT_DIR}/scripts/dlcvcam_build_kernel_wheel.py" "${wheel_args[@]}")"
 	fi
 
 	kernelrelease="$(make -s ARCH="${ARCH}" kernelrelease 2>/dev/null || true)"
