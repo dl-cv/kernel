@@ -115,6 +115,8 @@
 #define IMX296_GAINDLY_0FRAME			0x08
 #define IMX296_GAINDLY_1FRAME			0x09
 #define IMX296_BLKLEVEL				IMX296_REG_16BIT(0x3254)
+#define IMX296_BLKLEVEL_DEFAULT			0x03c
+#define IMX296_BLS_12BIT_DEFAULT		(IMX296_BLKLEVEL_DEFAULT << 2)
 
 #define IMX296_PGCTRL				IMX296_REG_8BIT(0x3238)
 #define IMX296_PGCTRL_REGEN			BIT(0)
@@ -227,11 +229,19 @@ MODULE_PARM_DESC(n1trace,
 			dev_info((dev), fmt, ##__VA_ARGS__);		\
 	} while (0)
 
+static atomic_t imx296_default_bls_12bit = ATOMIC_INIT(0);
+
 bool imx296_is_fast_trigger_active(void)
 {
 	return atomic_read(&imx296_fast_trigger_mode) != 0;
 }
 EXPORT_SYMBOL_GPL(imx296_is_fast_trigger_active);
+
+u32 imx296_get_default_bls_12bit(void)
+{
+	return (u32)atomic_read(&imx296_default_bls_12bit);
+}
+EXPORT_SYMBOL_GPL(imx296_get_default_bls_12bit);
 
 struct imx296_clk_params {
 	unsigned int freq;
@@ -1219,11 +1229,16 @@ static int imx296_apply_test_pattern_locked(struct imx296 *sensor, u32 value)
 			     IMX296_PGCTRL_REGEN |
 			     IMX296_PGCTRL_CLKEN |
 			     IMX296_PGCTRL_MODE(value - 1), &ret);
+		if (!ret)
+			atomic_set(&imx296_default_bls_12bit, 0);
 	} else {
 		imx296_write(sensor, IMX296_PGCTRL, IMX296_PGCTRL_CLKEN, &ret);
-		imx296_write(sensor, IMX296_BLKLEVEL, 0x3c, &ret);
+		imx296_write(sensor, IMX296_BLKLEVEL, IMX296_BLKLEVEL_DEFAULT, &ret);
 		imx296_write(sensor, IMX296_BLKLEVELAUTO,
 			     IMX296_BLKLEVELAUTO_ON, &ret);
+		if (!ret)
+			atomic_set(&imx296_default_bls_12bit,
+				   IMX296_BLS_12BIT_DEFAULT);
 	}
 
 	return ret;
@@ -1540,7 +1555,7 @@ static int imx296_setup(struct imx296 *sensor)
 		     sensor->pending_mode == IMX296_XTRIG_ONE_SHOT ?
 		     IMX296_GAINDLY_0FRAME : IMX296_GAINDLY_1FRAME,
 		     &ret);
-	imx296_write(sensor, IMX296_BLKLEVEL, 0x03c, &ret);
+	imx296_write(sensor, IMX296_BLKLEVEL, IMX296_BLKLEVEL_DEFAULT, &ret);
 	imx296_write(sensor, IMX296_VINT, IMX296_VINT_EN, &ret);
 
 	return ret;
@@ -2771,6 +2786,8 @@ static int imx296_probe(struct i2c_client *client,
 	if (ret)
 		goto err_subdev;
 
+	atomic_set(&imx296_default_bls_12bit, IMX296_BLS_12BIT_DEFAULT);
+
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_put_autosuspend(dev);
@@ -2808,6 +2825,7 @@ static void imx296_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx296 *sensor = to_imx296(sd);
 
+	atomic_set(&imx296_default_bls_12bit, 0);
 	v4l2_async_unregister_subdev(sd);
 	imx296_subdev_cleanup(sensor);
 	mutex_destroy(&sensor->mutex);

@@ -156,6 +156,7 @@ EXPORT_SYMBOL_GPL(rkisp_rx_err_grace_ms);
 
 #if IS_REACHABLE(CONFIG_VIDEO_IMX296)
 extern bool imx296_is_fast_trigger_active(void);
+extern u32 imx296_get_default_bls_12bit(void);
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
 extern bool ar0521_is_fast_trigger_active(void);
@@ -1881,6 +1882,28 @@ static void rkisp_monitor_init(struct rkisp_device *dev)
  * CR = 0.5R - 0.4598G - 0.0402B
  * 9 bit coeffs are signed integer values with 7 bit fractional
  */
+static void rkisp_config_default_bls(struct rkisp_device *dev)
+{
+	u32 bls_val = 0;
+
+	if (dev->isp_ver < ISP_V30 || dev->params_vdev.is_first_cfg)
+		return;
+
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+	bls_val = imx296_get_default_bls_12bit();
+#endif
+	if (!bls_val)
+		return;
+
+	rkisp_unite_write(dev, ISP3X_BLS_A_FIXED, bls_val, false);
+	rkisp_unite_write(dev, ISP3X_BLS_B_FIXED, bls_val, false);
+	rkisp_unite_write(dev, ISP3X_BLS_C_FIXED, bls_val, false);
+	rkisp_unite_write(dev, ISP3X_BLS_D_FIXED, bls_val, false);
+	rkisp_unite_write(dev, ISP3X_BLS_CTRL, CIF_ISP_BLS_ENA, false);
+	dev_info(dev->dev, "default BLS enabled: fixed=0x%x (12-bit)\n",
+		 bls_val);
+}
+
 static void rkisp_config_color_space(struct rkisp_device *dev)
 {
 	u32 val = 0;
@@ -2287,6 +2310,7 @@ static int rkisp_config_isp(struct rkisp_device *dev)
 		rkisp_params_disable_isp(&dev->params_vdev);
 	} else {
 		rkisp_config_color_space(dev);
+		rkisp_config_default_bls(dev);
 		rkisp_params_first_cfg(&dev->params_vdev, in_fmt,
 				       dev->isp_sdev.quantization);
 		rkisp_stats_first_ddr_config(&dev->stats_vdev);
