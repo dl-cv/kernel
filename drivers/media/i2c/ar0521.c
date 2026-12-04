@@ -477,13 +477,22 @@ static const char *ar0521_op_mode_name(enum ar0521_op_mode mode)
 	return "free_run";
 }
 
+#define AR0521_BLS_12BIT_DEFAULT	0x2a
+
 static atomic_t ar0521_fast_trigger_mode = ATOMIC_INIT(0);
+static atomic_t ar0521_default_bls_12bit = ATOMIC_INIT(0);
 
 bool ar0521_is_fast_trigger_active(void)
 {
 	return atomic_read(&ar0521_fast_trigger_mode) != 0;
 }
 EXPORT_SYMBOL_GPL(ar0521_is_fast_trigger_active);
+
+u32 ar0521_get_default_bls_12bit(void)
+{
+	return (u32)atomic_read(&ar0521_default_bls_12bit);
+}
+EXPORT_SYMBOL_GPL(ar0521_get_default_bls_12bit);
 
 static const char *ar0521_sync_mode_name(enum rkmodule_sync_mode mode)
 {
@@ -4066,6 +4075,7 @@ static int ar0521_probe(struct i2c_client *client)
 
 	atomic_set(&ar0521_fast_trigger_mode,
 		   sensor->active_mode == AR0521_TRIGGER_ONE_SHOT);
+	atomic_set(&ar0521_default_bls_12bit, AR0521_BLS_12BIT_DEFAULT);
 
 	return 0;
 
@@ -4095,6 +4105,7 @@ static void ar0521_remove(struct i2c_client *client)
 	struct ar0521 *sensor = to_ar0521(sd);
 
 	atomic_set(&ar0521_fast_trigger_mode, 0);
+	atomic_set(&ar0521_default_bls_12bit, 0);
 
 	if (sensor->sysfs_registered)
 		device_remove_group(&client->dev, &ar0521_attr_group);
