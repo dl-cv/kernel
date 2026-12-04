@@ -160,6 +160,7 @@ extern u32 imx296_get_default_bls_12bit(void);
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
 extern bool ar0521_is_fast_trigger_active(void);
+extern u32 ar0521_get_default_bls_12bit(void);
 #endif
 
 bool rkisp_rx_single_shot_active(struct rkisp_device *dev)
@@ -1891,6 +1892,10 @@ static void rkisp_config_default_bls(struct rkisp_device *dev)
 
 #if IS_REACHABLE(CONFIG_VIDEO_IMX296)
 	bls_val = imx296_get_default_bls_12bit();
+#endif
+#if IS_REACHABLE(CONFIG_VIDEO_AR0521)
+	if (!bls_val)
+		bls_val = ar0521_get_default_bls_12bit();
 #endif
 	if (!bls_val)
 		return;
