@@ -466,7 +466,7 @@ static const char *ar0521_op_mode_name(enum ar0521_op_mode mode)
 	return "free_run";
 }
 
-#define AR0521_BLS_12BIT_DEFAULT	0xa8
+#define AR0521_BLS_12BIT_DEFAULT	0x2a
 
 static atomic_t ar0521_fast_trigger_mode = ATOMIC_INIT(0);
 static atomic_t ar0521_default_bls_12bit = ATOMIC_INIT(0);
