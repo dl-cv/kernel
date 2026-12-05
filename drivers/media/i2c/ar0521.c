@@ -2634,7 +2634,7 @@ static const struct initial_reg {
 
 	REGS(be(0x3EC0),
 	     be(0x1E00),  /* 3EC0: SFbin/SH mode settings */
-	     be(0x100A),  /* 3EC2: CLK divider for ramp for 10 bit 400MH */
+	     be(0x100B),  /* 3EC2: CLK divider for ramp for 12 bit 400MHz */
 	     /* 3EC4: FSC clamps for HDR mode and adc comp power down co */
 	     be(0x3300),
 	     be(0xEA44),  /* 3EC6: VLN and clk gating controls */
@@ -2647,7 +2647,7 @@ static const struct initial_reg {
 	     be(0xA53D),  /* 3ED2: Ramp offset */
 	     be(0x862F),  /* 3ED4: TXLO open loop/row driver settings */
 	     be(0x4081),  /* 3ED6: Txlatch fr cfpn rows/vln bias */
-	     be(0x8003),  /* 3ED8: Ramp step setting for 10 bit 400 Mhz */
+	     be(0x4003),  /* 3ED8: Ramp step setting for 12 bit 400 MHz */
 	     be(0xA580),  /* 3EDA: Ramp Offset */
 	     be(0xC000),  /* 3EDC: over range for rst and under range for sig */
 	     be(0xC103)), /* 3EDE: over range for sig and col dec clk settings */
