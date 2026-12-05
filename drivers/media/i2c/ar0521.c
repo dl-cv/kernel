@@ -6,7 +6,7 @@
  * - Przemysłowy Instytut Automatyki i Pomiarów PIAP
  * Written by Krzysztof Hałasa
  *
- * Rockchip / DLCVCAM integration, RAW10 4-lane, AND9573 slave trigger.
+ * Rockchip / DLCVCAM integration, RAW12 4-lane, AND9573 slave trigger.
  */
 
 #include <linux/clk.h>
@@ -56,50 +56,41 @@
 #define AR0521_PLL_MAX				(1280 * 1000 * 1000)
 
 /*
- * AND9573 p18 Table 5, RAW10 Full, 27 MHz EXTCLK (register values as-is):
- *   vt_pix=5, vt_sys=1, pre1=pre2=3, mult1=89, mult2=115,
- *   op_pix=10, op_sys=1.
+ * RAW12 Full, 27 MHz EXTCLK (same 1026 Mbps/lane MIPI link, 12-bit dividers):
+ *   vt_pix=6, vt_sys=1, pre1=pre2=3, mult1=89, mult2=115,
+ *   op_pix=12, op_sys=1.
  *
- * RR 0x0304 / 0x0306 packing (pre2/pre1 and pll_multiplier2/1):
- *   0x0304 = (pre2 << 8) | pre1 = 0x0303
- *   0x0306 = (mult2 << 8) | mult1 = 0x7359
- *
- * Datasheet p10: PLL multipliers must be even; an odd programmed M is
- * used as M-1. Registers still write Table 5's 89/115; software clocks
- * use the effective even values 88/114. Do not mix nominal Table M with
- * derived VCO / VT / link / pixel rates.
- *
- * Effective clocks (27 MHz * Meff / pre):
+ * Effective clocks (27 MHz * Meff / pre, odd M used as M-1 = 88/114):
  *   PLL1 VCO = 27e6 * 88 / 3 = 792 MHz
  *   PLL2 VCO = 27e6 * 114 / 3 = 1026 MHz
- *   VT pix   = PLL2 / vt_pix = 1026 / 5 = 205.2 MHz
- *   Word clk = PLL2 / op_pix = 1026 / 10 = 102.6 MHz
+ *   VT pix   = PLL2 / vt_pix = 1026 / 6 = 171.0 MHz
+ *   Word clk = PLL2 / op_pix = 1026 / 12 = 85.5 MHz
  *   MIPI bitrate/lane = PLL2 VCO = 1026 Mbps
  *   V4L2 link_freq    = bitrate/2 = 513 MHz
- *   4-lane RAW10 pixel_rate = 1026e6 * 4 / 10 = 410.4 MHz = 2 * VT
+ *   4-lane RAW12 pixel_rate = 1026e6 * 4 / 12 = 342.0 MHz = 2 * VT
  *
- * RAW10 0x0112 = 0x0A0A; 4-lane 0x31AE = 0x0204.
+ * RAW12 0x0112 = 0x0C0C; 4-lane 0x31AE = 0x0204; ADC 12-bit 0x3F3E = 0x0001.
  */
 #define AR0521_PLL_PRE				3U
 #define AR0521_PLL1_MULT_REG			89U
 #define AR0521_PLL2_MULT_REG			115U
 #define AR0521_PLL1_MULT_EFF			(AR0521_PLL1_MULT_REG & ~1U)
 #define AR0521_PLL2_MULT_EFF			(AR0521_PLL2_MULT_REG & ~1U)
-#define AR0521_VT_PIX_CLK_DIV			5U
+#define AR0521_VT_PIX_CLK_DIV			6U
 #define AR0521_VT_SYS_CLK_DIV			1U
-#define AR0521_OP_PIX_CLK_DIV			10U
+#define AR0521_OP_PIX_CLK_DIV			12U
 #define AR0521_OP_SYS_CLK_DIV			1U
 #define AR0521_PLL1_VCO_HZ			792000000ULL
 #define AR0521_PLL2_VCO_HZ			1026000000ULL
-#define AR0521_VT_PIX_CLK_HZ			205200000ULL
-#define AR0521_WORD_CLK_HZ			102600000ULL
+#define AR0521_VT_PIX_CLK_HZ			171000000ULL
+#define AR0521_WORD_CLK_HZ			85500000ULL
 #define AR0521_MIPI_BITRATE_PER_LANE_HZ		1026000000ULL
 #define AR0521_LINK_FREQ_HZ			513000000LL
-#define AR0521_PIXEL_RATE			410400000ULL
+#define AR0521_PIXEL_RATE			342000000ULL
 #define AR0521_PIXEL_RATE_MIN			(168 * 1000 * 1000ULL)
 #define AR0521_PIXEL_RATE_MAX			(420 * 1000 * 1000ULL)
 #define AR0521_NUM_DATA_LANES			4U
-#define AR0521_BITS_PER_SAMPLE			10U
+#define AR0521_BITS_PER_SAMPLE			12U
 
 /*
  * AND9484 default window is 2600x1952 starting at (4,4). Product mode
@@ -117,22 +108,20 @@
 #define AR0521_DEFAULT_LEFT			8U
 #define AR0521_DEFAULT_TOP			8U
 
-#define AR0521_WIDTH_BLANKING_MIN		572U
+/*
+ * 12-bit ADC conversion requires >= 5300 LLPCK/total_width at 342 MHz pixel_rate
+ * (~15.5 us/line, max ~32 fps at 2592x1944).
+ * FLL = round(342.0e6 / (5300 * 30)) = 2150 (even). VBLANK = 2150 - 1944 = 206.
+ * Actual fps = 342.0e6 / (5300 * 2150) ≈ 30.01 fps.
+ */
+#define AR0521_WIDTH_BLANKING_MIN		2708U
 #define AR0521_HEIGHT_BLANKING_MIN		38U /* must be even */
-#define AR0521_TOTAL_WIDTH_MIN			2968U
+#define AR0521_TOTAL_WIDTH_MIN			5300U
 #define AR0521_TOTAL_HEIGHT_MAX			65535U
 #define AR0521_CIT_MARGIN			4U
 #define AR0521_MIN_FRAME_BLANK_LINES		28U
 
-/*
- * Product default ~30 fps at 2592x1944, LLPCK/total_width = 3164.
- * FLL = round(pixel_rate / (LLPCK * 30)) = round(410.4e6 / (3164 * 30))
- *     = 4324 (even). VBLANK = FLL - 1944 = 2380 (even).
- * Constraints: even VBLANK; FLL >= active + 28 and CIT + 4.
- * Actual fps = 410.4e6 / (3164 * 4324) ≈ 29.998 fps. This is a product
- * default, not a Table 5 30 fps definition.
- */
-#define AR0521_DEFAULT_TOTAL_HEIGHT		4324U
+#define AR0521_DEFAULT_TOTAL_HEIGHT		2150U
 #define AR0521_HEIGHT_BLANKING_DEFAULT		(AR0521_DEFAULT_TOTAL_HEIGHT - \
 						 AR0521_HEIGHT_MAX)
 
@@ -464,10 +453,10 @@ static const s64 ar0521_link_freq_menu[] = {
 };
 
 static const u32 ar0521_mbus_codes[] = {
-	MEDIA_BUS_FMT_SGRBG10_1X10,
-	MEDIA_BUS_FMT_SRGGB10_1X10,
-	MEDIA_BUS_FMT_SBGGR10_1X10,
-	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SGRBG12_1X12,
+	MEDIA_BUS_FMT_SRGGB12_1X12,
+	MEDIA_BUS_FMT_SBGGR12_1X12,
+	MEDIA_BUS_FMT_SGBRG12_1X12,
 };
 
 static const char *ar0521_op_mode_name(enum ar0521_op_mode mode)
@@ -477,7 +466,7 @@ static const char *ar0521_op_mode_name(enum ar0521_op_mode mode)
 	return "free_run";
 }
 
-#define AR0521_BLS_12BIT_DEFAULT	0x2a
+#define AR0521_BLS_12BIT_DEFAULT	0xa8
 
 static atomic_t ar0521_fast_trigger_mode = ATOMIC_INIT(0);
 static atomic_t ar0521_default_bls_12bit = ATOMIC_INIT(0);
@@ -1039,7 +1028,7 @@ static int ar0521_set_geometry(struct ar0521 *sensor)
 
 static int ar0521_write_pll(struct ar0521 *sensor)
 {
-	/* Table 5 RAW10 Full: 0x0304=0x0303, 0x0306=0x7359 (odd M as-is). */
+	/* RAW12 Full: 0x0300=6, 0x0308=12, 0x0304=0x0303, 0x0306=0x7359. */
 	__be16 pll_regs[] = {
 		be(AR0521_REG_VT_PIX_CLK_DIV),
 		be(AR0521_VT_PIX_CLK_DIV),
@@ -2536,10 +2525,10 @@ static const struct initial_reg {
 	const __be16 *data; /* data[0] is register address */
 	unsigned int count;
 } initial_regs[] = {
-	REGS(be(0x0112), be(0x0A0A)), /* RAW10/RAW10; ADC 10-bit via 0x3F3E */
+	REGS(be(0x0112), be(0x0C0C)), /* RAW12/RAW12; ADC 12-bit via 0x3F3E */
 
-	/* PEDESTAL+2 :+2 is a workaround for 10bit mode +0.5 rounding */
-	REGS(be(0x301E), be(0x00AA)),
+	/* 12-bit pedestal = 0xA8 (168 in 12-bit, matching 0x2A in 10-bit) */
+	REGS(be(0x301E), be(0x00A8)),
 
 	/* corrections_recommended_bayer */
 	REGS(be(0x3042),
@@ -2560,7 +2549,7 @@ static const struct initial_reg {
 	/* RNC: rnc scaling factor = * 54 / 64 (32 / 38 * 64 = 53.9) */
 	REGS(be(0x30EE), be(0x1136)),
 	REGS(be(0x30FA), be(0xFD00)), /* GPIO0 = flash, GPIO1 = constant low */
-	REGS(be(0x3120), be(0x0005)), /* p1 dither enabled for 10bit mode */
+	REGS(be(0x3120), be(0x0001)), /* dither disabled for 12bit mode */
 	REGS(be(0x3172), be(0x0206)), /* txlo clk divider options */
 	/* FDOC:fdoc settings with fdoc every frame turned of */
 	REGS(be(0x3180), be(0x9434)),
@@ -2690,7 +2679,7 @@ static const struct initial_reg {
 	REGS(be(0x3F2C), be(0x442E)),
 
 	REGS(be(0x3F3E),
-	     be(0x0000),  /* 3F3E: Switch ADC from 12 bit to 10 bit mode */
+	     be(0x0001),  /* 3F3E: 12-bit ADC mode */
 	     be(0x1511),  /* 3F40: couple k factor 0 */
 	     be(0x1511),  /* 3F42: couple k factor 1 */
 	     be(0x0707)), /* 3F44: couple k factor 2 */
@@ -4009,7 +3998,7 @@ static int ar0521_probe(struct i2c_client *client)
 	sensor->crop.height = AR0521_HEIGHT_MAX;
 	sensor->format.width = AR0521_WIDTH_MAX;
 	sensor->format.height = AR0521_HEIGHT_MAX;
-	sensor->format.code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	sensor->format.code = MEDIA_BUS_FMT_SGRBG12_1X12;
 	sensor->format.field = V4L2_FIELD_NONE;
 	sensor->format.colorspace = V4L2_COLORSPACE_RAW;
 	sensor->format.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -4063,7 +4052,7 @@ static int ar0521_probe(struct i2c_client *client)
 		 AR0521_PLL1_VCO_HZ, AR0521_PLL2_VCO_HZ,
 		 AR0521_VT_PIX_CLK_HZ, AR0521_WORD_CLK_HZ);
 	dev_info(dev,
-		 "MIPI: bitrate/lane=%llu link_freq=%lld pixel_rate=%llu lanes=%u RAW10\n",
+		 "MIPI: bitrate/lane=%llu link_freq=%lld pixel_rate=%llu lanes=%u RAW12\n",
 		 AR0521_MIPI_BITRATE_PER_LANE_HZ, AR0521_LINK_FREQ_HZ,
 		 AR0521_PIXEL_RATE, sensor->lane_count);
 	dev_info(dev, "sync mode: %s\n",
