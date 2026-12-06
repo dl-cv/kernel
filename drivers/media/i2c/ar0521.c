@@ -148,6 +148,12 @@
 #define AR0521_MODEL_ID				0x0457
 #define AR0521_REG_MODEL_ID			0x3000
 #define AR0521_REG_REVISION			0x0002
+#define AR0521_REG_CCP2_CHANNEL_MODE		0x0110
+#define AR0521_REG_READ_STYLE			0x303E
+#define AR0521_REG_COARSE_INTEGRATION2_TIME	0x3088
+#define AR0521_REG_MIPI_INTERLEAVE_CTRL		0x31D8
+#define AR0521_REG_MIPI_INTERLEAVE_CTRL2	0x3220
+#define AR0521_REG_T1_T2_INTERVAL		0x3400
 
 #define AR0521_REG_VT_PIX_CLK_DIV		0x0300
 #define AR0521_REG_VT_SYS_CLK_DIV		0x0302
@@ -380,7 +386,13 @@ struct ar0521 {
 	bool streaming;
 	bool power_on;
 	bool sysfs_registered;
+	bool seq_loaded;
 	unsigned int lane_count;
+
+	u8 hdr_mode;
+	u8 hdr_vc_swap;
+	u32 hdr_ratio;
+	u16 hdr_mipi_ctrl2;
 
 	enum rkmodule_sync_mode sync_mode;
 	enum ar0521_op_mode active_mode;
@@ -1117,6 +1129,41 @@ static int ar0521_apply_vblank_locked(struct ar0521 *sensor, u32 vblank)
 				total_height);
 }
 
+static int ar0521_apply_hdr_exposure_locked(struct ar0521 *sensor,
+					    u32 frame_lines,
+					    u32 exposure_us)
+{
+	u64 row_time_hdr_ns = 2ULL * ar0521_line_period_ns(sensor);
+	u32 ratio = clamp_t(u32, sensor->hdr_ratio, 2U, 64U);
+	u32 cit_t1, cit_t2, interval, min_fll, fll;
+	int ret;
+
+	cit_t1 = DIV_ROUND_CLOSEST_ULL((u64)exposure_us * 1000ULL,
+				       row_time_hdr_ns);
+	cit_t1 = clamp_t(u32, cit_t1, 8U, 60000U);
+	cit_t2 = max_t(u32, 4U, cit_t1 / ratio);
+	if (cit_t2 >= cit_t1)
+		cit_t2 = max_t(u32, 1U, cit_t1 - 1U);
+	interval = cit_t2 + 4U;
+	min_fll = max_t(u32, sensor->format.height + interval + 28U,
+			cit_t1 + interval + 4U);
+	fll = clamp_t(u32, max_t(u32, frame_lines, min_fll),
+		      min_fll, AR0521_TOTAL_HEIGHT_MAX);
+
+	ret = ar0521_write_reg(sensor, AR0521_REG_FRAME_LENGTH_LINES, fll);
+	if (ret)
+		return ret;
+	ret = ar0521_write_reg(sensor, AR0521_REG_T1_T2_INTERVAL, interval);
+	if (ret)
+		return ret;
+	ret = ar0521_write_reg(sensor, AR0521_REG_COARSE_INTEGRATION_TIME,
+			       cit_t1);
+	if (ret)
+		return ret;
+	return ar0521_write_reg(sensor, AR0521_REG_COARSE_INTEGRATION2_TIME,
+				cit_t2);
+}
+
 static int ar0521_apply_exposure_for_vblank_locked(struct ar0521 *sensor,
 						   enum ar0521_op_mode mode,
 						   u32 vblank,
@@ -1127,6 +1174,10 @@ static int ar0521_apply_exposure_for_vblank_locked(struct ar0521 *sensor,
 	bool grr_trigger = mode == AR0521_TRIGGER_ONE_SHOT &&
 			   sensor->grr_rearm;
 	int ret;
+
+	if (sensor->hdr_mode && mode == AR0521_FREE_RUN)
+		return ar0521_apply_hdr_exposure_locked(sensor, frame_lines,
+							exposure_us);
 
 	if (!grr_trigger) {
 		u64 request_ns = (u64)exposure_us * 1000ULL;
@@ -1190,10 +1241,12 @@ static int ar0521_wait_standby_locked(struct ar0521 *sensor)
 			      &integration_lines);
 	if (ret)
 		return ret;
-	frame_us = DIV_ROUND_UP_ULL((u64)line_length * frame_lines * 1000000ULL,
+	frame_us = DIV_ROUND_UP_ULL((u64)line_length * frame_lines *
+				    (sensor->hdr_mode ? 2000000ULL : 1000000ULL),
 				    AR0521_PIXEL_RATE);
 	exposure_us = DIV_ROUND_UP_ULL((u64)line_length * integration_lines *
-				       1000000ULL, AR0521_PIXEL_RATE);
+				       (sensor->hdr_mode ? 2000000ULL : 1000000ULL),
+				       AR0521_PIXEL_RATE);
 	exposure_us = max_t(u64, exposure_us, sensor->exposure->val);
 	/* Allow a frame plus the longer integration/frame period, and 10ms I2C margin. */
 	deadline = ktime_get_ns() +
@@ -2388,6 +2441,178 @@ static ssize_t ers_last_show(struct device *dev, struct device_attribute *attr,
 
 static DEVICE_ATTR_RO(ers_last);
 
+static ssize_t hdr_mode_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	ssize_t len;
+
+	if (!sensor)
+		return -ENODEV;
+
+	mutex_lock(&sensor->mutex);
+	len = sysfs_emit(buf, "%u\n", sensor->hdr_mode);
+	mutex_unlock(&sensor->mutex);
+	return len;
+}
+
+static ssize_t hdr_mode_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	unsigned int val;
+	int ret = 0;
+
+	if (!sensor)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &val) || val > 2)
+		return -EINVAL;
+
+	mutex_lock(&sensor->mutex);
+	if (sensor->streaming)
+		ret = -EBUSY;
+	else
+		sensor->hdr_mode = (u8)val;
+	mutex_unlock(&sensor->mutex);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(hdr_mode);
+
+static ssize_t hdr_vc_swap_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	ssize_t len;
+
+	if (!sensor)
+		return -ENODEV;
+
+	mutex_lock(&sensor->mutex);
+	len = sysfs_emit(buf, "%u\n", sensor->hdr_vc_swap);
+	mutex_unlock(&sensor->mutex);
+	return len;
+}
+
+static ssize_t hdr_vc_swap_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	unsigned int val;
+	int ret = 0;
+
+	if (!sensor)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &val) || val > 1)
+		return -EINVAL;
+
+	mutex_lock(&sensor->mutex);
+	if (sensor->streaming)
+		ret = -EBUSY;
+	else
+		sensor->hdr_vc_swap = (u8)val;
+	mutex_unlock(&sensor->mutex);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(hdr_vc_swap);
+
+static ssize_t hdr_ratio_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	ssize_t len;
+
+	if (!sensor)
+		return -ENODEV;
+
+	mutex_lock(&sensor->mutex);
+	len = sysfs_emit(buf, "%u\n", sensor->hdr_ratio);
+	mutex_unlock(&sensor->mutex);
+	return len;
+}
+
+static ssize_t hdr_ratio_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	unsigned int val;
+	int ret = 0;
+
+	if (!sensor)
+		return -ENODEV;
+	if (kstrtouint(buf, 0, &val) || val < 2 || val > 64)
+		return -EINVAL;
+
+	mutex_lock(&sensor->mutex);
+	sensor->hdr_ratio = val;
+	if (sensor->streaming && sensor->hdr_mode &&
+	    sensor->active_mode == AR0521_FREE_RUN &&
+	    pm_runtime_active(sensor->dev)) {
+		u32 vblank = sensor->vblank ? sensor->vblank->val :
+					      AR0521_HEIGHT_BLANKING_MIN;
+		u32 frame_lines = sensor->format.height + vblank;
+		int hold_ret;
+
+		ret = ar0521_group_hold(sensor, true);
+		if (!ret)
+			ret = ar0521_apply_hdr_exposure_locked(
+				sensor, frame_lines, sensor->exposure->val);
+		hold_ret = ar0521_group_hold(sensor, false);
+		if (!ret)
+			ret = hold_ret;
+	}
+	mutex_unlock(&sensor->mutex);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(hdr_ratio);
+
+static ssize_t hdr_mipi_ctrl2_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	ssize_t len;
+
+	if (!sensor)
+		return -ENODEV;
+
+	mutex_lock(&sensor->mutex);
+	len = sysfs_emit(buf, "0x%04x\n", sensor->hdr_mipi_ctrl2);
+	mutex_unlock(&sensor->mutex);
+	return len;
+}
+
+static ssize_t hdr_mipi_ctrl2_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct ar0521 *sensor = ar0521_from_dev(dev);
+	u16 val;
+	int ret = 0;
+
+	if (!sensor)
+		return -ENODEV;
+	if (kstrtou16(buf, 0, &val))
+		return -EINVAL;
+
+	mutex_lock(&sensor->mutex);
+	if (sensor->streaming)
+		ret = -EBUSY;
+	else
+		sensor->hdr_mipi_ctrl2 = val;
+	mutex_unlock(&sensor->mutex);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(hdr_mipi_ctrl2);
+
 static struct attribute *ar0521_attrs[] = {
 	&dev_attr_grr_rearm.attr,
 	&dev_attr_grr_last.attr,
@@ -2395,6 +2620,10 @@ static struct attribute *ar0521_attrs[] = {
 	&dev_attr_run_mode.attr,
 	&dev_attr_trigger.attr,
 	&dev_attr_trigger_pulse_us.attr,
+	&dev_attr_hdr_mode.attr,
+	&dev_attr_hdr_vc_swap.attr,
+	&dev_attr_hdr_ratio.attr,
+	&dev_attr_hdr_mipi_ctrl2.attr,
 	NULL
 };
 
@@ -2690,8 +2919,9 @@ static void ar0521_power_off_partial(struct ar0521 *sensor, int n_supplies,
 {
 	int i;
 
-	/* POR discards on-sensor GRR/slave state; drop stale software backup. */
+	/* POR discards on-sensor GRR/slave/sequencer state; drop stale software backup. */
 	sensor->slave_backup_valid = false;
+	sensor->seq_loaded = false;
 
 	if (clk_on && sensor->extclk)
 		clk_disable_unprepare(sensor->extclk);
@@ -2753,7 +2983,15 @@ static int ar0521_power_on(struct ar0521 *sensor)
 	/* Datasheet: >= 45000 extclk cycles after RESET_N deassert. */
 	usleep_range(2000, 2500);
 
+	sensor->seq_loaded = false;
 	for (cnt = 0; cnt < ARRAY_SIZE(initial_regs); cnt++) {
+		u16 first_reg = be16_to_cpu(initial_regs[cnt].data[0]);
+
+		if (first_reg == 0x3D00) {
+			if (sensor->hdr_mode == 2)
+				continue;
+			sensor->seq_loaded = true;
+		}
 		ret = ar0521_write_regs(sensor, initial_regs[cnt].data,
 					initial_regs[cnt].count);
 		if (ret)
@@ -3156,6 +3394,32 @@ out_pm:
 	return ret;
 }
 
+static int ar0521_apply_hdr_mode_regs_locked(struct ar0521 *sensor)
+{
+	int ret;
+
+	if (sensor->hdr_mode) {
+		/*
+		 * 0x0110 (8-bit): bit0=1 enables MIPI Virtual Channel; preserve
+		 * 0x0111=0x01 (ccp2_signalling_mode=Data/Strobe).
+		 */
+		ret = ar0521_write_reg(sensor, AR0521_REG_CCP2_CHANNEL_MODE,
+				       0x0101);
+		if (ret)
+			return ret;
+		ret = ar0521_write_reg(sensor, AR0521_REG_MIPI_INTERLEAVE_CTRL2,
+				       sensor->hdr_mipi_ctrl2);
+		if (ret)
+			return ret;
+		return ar0521_write_reg(sensor, AR0521_REG_READ_STYLE, 0x0001);
+	}
+
+	ret = ar0521_write_reg(sensor, AR0521_REG_MIPI_INTERLEAVE_CTRL2, 0x002B);
+	if (ret)
+		return ret;
+	return ar0521_write_reg(sensor, AR0521_REG_READ_STYLE, 0x0000);
+}
+
 static int ar0521_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct ar0521 *sensor = to_ar0521(sd);
@@ -3175,8 +3439,12 @@ static int ar0521_s_stream(struct v4l2_subdev *sd, int enable)
 		ar0521_light_source_set_locked(sensor, false);
 		if (!ret) {
 			sensor->streaming = false;
-			pm_runtime_mark_last_busy(sensor->dev);
-			pm_runtime_put_autosuspend(sensor->dev);
+			if (sensor->hdr_mode) {
+				pm_runtime_put_sync(sensor->dev);
+			} else {
+				pm_runtime_mark_last_busy(sensor->dev);
+				pm_runtime_put_autosuspend(sensor->dev);
+			}
 		} else
 			sensor->grr_faulted = true;
 		goto unlock;
@@ -3189,6 +3457,14 @@ static int ar0521_s_stream(struct v4l2_subdev *sd, int enable)
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret < 0)
 		goto unlock;
+
+	if ((sensor->hdr_mode == 2 && sensor->seq_loaded) ||
+	    (sensor->hdr_mode != 2 && !sensor->seq_loaded)) {
+		ar0521_power_off(sensor);
+		ret = ar0521_power_on(sensor);
+		if (ret)
+			goto err_standby;
+	}
 
 	ret = ar0521_stream_off_bits(sensor);
 	if (ret)
@@ -3212,6 +3488,9 @@ static int ar0521_s_stream(struct v4l2_subdev *sd, int enable)
 		goto err_pm;
 
 	ret = ar0521_apply_mode_regs_locked(sensor, sensor->pending_mode);
+	if (ret)
+		goto err_pm;
+	ret = ar0521_apply_hdr_mode_regs_locked(sensor);
 	if (ret)
 		goto err_pm;
 	ret = ar0521_prepare_mode_stream_locked(sensor, sensor->pending_mode);
@@ -3307,6 +3586,38 @@ static int ar0521_g_mbus_config(struct v4l2_subdev *sd, unsigned int pad_id,
 	return 0;
 }
 
+static void ar0521_get_hdr_cfg(struct ar0521 *sensor,
+			       struct rkmodule_hdr_cfg *hdr_cfg)
+{
+	memset(hdr_cfg, 0, sizeof(*hdr_cfg));
+	hdr_cfg->esp.mode = HDR_NORMAL_VC;
+	hdr_cfg->hdr_mode = sensor->hdr_mode ? HDR_X2 : NO_HDR;
+}
+
+static int ar0521_get_channel_info(struct ar0521 *sensor,
+				   struct rkmodule_channel_info *ch_info)
+{
+	if (ch_info->index > 3)
+		return -EINVAL;
+
+	mutex_lock(&sensor->mutex);
+	ch_info->width = sensor->format.width;
+	ch_info->height = sensor->format.height;
+	ch_info->bus_fmt = sensor->format.code;
+	ch_info->field = V4L2_FIELD_NONE;
+	if (!sensor->hdr_mode) {
+		ch_info->vc = 0;
+	} else if (ch_info->index == 0) {
+		ch_info->vc = sensor->hdr_vc_swap ? 1 : 0;
+	} else if (ch_info->index == 1) {
+		ch_info->vc = sensor->hdr_vc_swap ? 0 : 1;
+	} else {
+		ch_info->vc = ch_info->index;
+	}
+	mutex_unlock(&sensor->mutex);
+	return 0;
+}
+
 static long ar0521_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
 	struct ar0521 *sensor = to_ar0521(sd);
@@ -3318,6 +3629,15 @@ static long ar0521_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	case RKMODULE_GET_MODULE_INFO:
 		ar0521_get_module_inf(sensor, (struct rkmodule_inf *)arg);
 		break;
+	case RKMODULE_GET_HDR_CFG:
+		mutex_lock(&sensor->mutex);
+		ar0521_get_hdr_cfg(sensor, (struct rkmodule_hdr_cfg *)arg);
+		mutex_unlock(&sensor->mutex);
+		break;
+	case RKMODULE_GET_CHANNEL_INFO:
+		ret = ar0521_get_channel_info(sensor,
+					      (struct rkmodule_channel_info *)arg);
+		break;
 	case RKMODULE_SET_QUICK_STREAM:
 		stream = *((u32 *)arg);
 		mutex_lock(&sensor->mutex);
@@ -3325,7 +3645,7 @@ static long ar0521_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		mutex_unlock(&sensor->mutex);
 		break;
 	case RKMODULE_GET_SYNC_MODE:
-		*((u32 *)arg) = sensor->sync_mode;
+		*((u32 *)arg) = sensor->hdr_mode ? NO_SYNC_MODE : sensor->sync_mode;
 		break;
 	case RKMODULE_SET_SYNC_MODE:
 		sync_mode = *((u32 *)arg);
@@ -3349,6 +3669,8 @@ static long ar0521_compat_ioctl32(struct v4l2_subdev *sd,
 {
 	void __user *up = compat_ptr(arg);
 	struct rkmodule_inf *inf;
+	struct rkmodule_hdr_cfg *hdr_cfg;
+	struct rkmodule_channel_info *ch_info;
 	long ret;
 	u32 stream = 0;
 	u32 sync_mode = 0;
@@ -3362,6 +3684,27 @@ static long ar0521_compat_ioctl32(struct v4l2_subdev *sd,
 		if (!ret && copy_to_user(up, inf, sizeof(*inf)))
 			ret = -EFAULT;
 		kfree(inf);
+		break;
+	case RKMODULE_GET_HDR_CFG:
+		hdr_cfg = kzalloc(sizeof(*hdr_cfg), GFP_KERNEL);
+		if (!hdr_cfg)
+			return -ENOMEM;
+		ret = ar0521_ioctl(sd, cmd, hdr_cfg);
+		if (!ret && copy_to_user(up, hdr_cfg, sizeof(*hdr_cfg)))
+			ret = -EFAULT;
+		kfree(hdr_cfg);
+		break;
+	case RKMODULE_GET_CHANNEL_INFO:
+		ch_info = kzalloc(sizeof(*ch_info), GFP_KERNEL);
+		if (!ch_info)
+			return -ENOMEM;
+		if (copy_from_user(ch_info, up, sizeof(*ch_info)))
+			ret = -EFAULT;
+		else
+			ret = ar0521_ioctl(sd, cmd, ch_info);
+		if (!ret && copy_to_user(up, ch_info, sizeof(*ch_info)))
+			ret = -EFAULT;
+		kfree(ch_info);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 		if (copy_from_user(&stream, up, sizeof(stream)))
@@ -3867,6 +4210,10 @@ static int ar0521_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio),
 				     "failed to get reset-gpios\n");
 
+	sensor->hdr_mode = 0;
+	sensor->hdr_vc_swap = 0;
+	sensor->hdr_ratio = 8;
+	sensor->hdr_mipi_ctrl2 = 0x012C;
 	sensor->trigger_pulse_us = AR0521_TRIGGER_PULSE_US_DEFAULT;
 	ret = of_property_read_u32(node, OF_AR0521_TRIGGER_PULSE_US,
 				   &trigger_mode);
