@@ -3645,7 +3645,7 @@ static long ar0521_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		mutex_unlock(&sensor->mutex);
 		break;
 	case RKMODULE_GET_SYNC_MODE:
-		*((u32 *)arg) = sensor->sync_mode;
+		*((u32 *)arg) = sensor->hdr_mode ? NO_SYNC_MODE : sensor->sync_mode;
 		break;
 	case RKMODULE_SET_SYNC_MODE:
 		sync_mode = *((u32 *)arg);
@@ -4213,7 +4213,7 @@ static int ar0521_probe(struct i2c_client *client)
 	sensor->hdr_mode = 0;
 	sensor->hdr_vc_swap = 0;
 	sensor->hdr_ratio = 8;
-	sensor->hdr_mipi_ctrl2 = 0x012B;
+	sensor->hdr_mipi_ctrl2 = 0x012C;
 	sensor->trigger_pulse_us = AR0521_TRIGGER_PULSE_US_DEFAULT;
 	ret = of_property_read_u32(node, OF_AR0521_TRIGGER_PULSE_US,
 				   &trigger_mode);
