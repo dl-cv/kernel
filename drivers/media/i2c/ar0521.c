@@ -714,6 +714,29 @@ static int ar0521_write_reg(struct ar0521 *sensor, u16 reg, u16 val)
 	return ar0521_write_regs(sensor, buf, 2);
 }
 
+static int ar0521_write_reg8(struct ar0521 *sensor, u16 reg, u8 val)
+{
+	struct i2c_client *client = sensor->client;
+	u8 buf[3] = { reg >> 8, reg & 0xff, val };
+	struct i2c_msg msg = {
+		.addr = client->addr,
+		.flags = client->flags,
+		.len = sizeof(buf),
+		.buf = buf,
+	};
+	int ret;
+
+	ret = i2c_transfer(client->adapter, &msg, 1);
+	if (ret != 1) {
+		if (ret >= 0)
+			ret = -EIO;
+		dev_err(sensor->dev, "I2C write8 0x%04x error %d\n", reg, ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static int ar0521_read_reg(struct ar0521 *sensor, u16 reg, u16 *val)
 {
 	struct i2c_client *client = sensor->client;
@@ -762,9 +785,13 @@ static int ar0521_update_bits(struct ar0521 *sensor, u16 reg, u16 mask, u16 val)
 
 static int ar0521_group_hold(struct ar0521 *sensor, bool hold)
 {
-	/* SMIA grouped_parameter_hold alias; avoids whole-word 0x301A writes. */
-	return ar0521_write_reg(sensor, AR0521_REG_GROUPED_PARAMETER_HOLD,
-				hold ? 1 : 0);
+	/*
+	 * 0x0104 is an 8-bit SMIA grouped_parameter_hold alias (0x301A[15]).
+	 * A 16-bit write spills into 0x0105 (mask_corrupted_frames / 0x301A[9])
+	 * and clears bad-frame masking on release.
+	 */
+	return ar0521_write_reg8(sensor, AR0521_REG_GROUPED_PARAMETER_HOLD,
+				 hold ? 1 : 0);
 }
 
 static u32 ar0521_mbus_code(const struct ar0521 *sensor)
@@ -1148,7 +1175,8 @@ static int ar0521_apply_hdr_exposure_locked(struct ar0521 *sensor,
 	min_fll = max_t(u32, sensor->format.height + interval + 28U,
 			cit_t1 + interval + 4U);
 	fll = clamp_t(u32, max_t(u32, frame_lines, min_fll),
-		      min_fll, AR0521_TOTAL_HEIGHT_MAX);
+		      min_fll, AR0521_TOTAL_HEIGHT_MAX & ~1U);
+	fll = min_t(u32, (fll + 1U) & ~1U, AR0521_TOTAL_HEIGHT_MAX & ~1U);
 
 	ret = ar0521_write_reg(sensor, AR0521_REG_FRAME_LENGTH_LINES, fll);
 	if (ret)
@@ -1185,7 +1213,7 @@ static int ar0521_apply_exposure_for_vblank_locked(struct ar0521 *sensor,
 		lines = max_t(u32, 1,
 			      DIV_ROUND_CLOSEST_ULL(request_ns,
 						    ar0521_line_period_ns(sensor)));
-		max_lines = AR0521_TOTAL_HEIGHT_MAX - AR0521_CIT_MARGIN;
+		max_lines = (AR0521_TOTAL_HEIGHT_MAX & ~1U) - AR0521_CIT_MARGIN;
 		lines = min_t(u32, lines, max_lines);
 	} else {
 		lines = ar0521_exposure_us_to_lines_locked(sensor, exposure_us,
@@ -1195,7 +1223,8 @@ static int ar0521_apply_exposure_for_vblank_locked(struct ar0521 *sensor,
 
 	/* ERS grows FLL; GRR keeps 0x3012 inside the current FLL-4. */
 	if (!grr_trigger && frame_lines < min_fll) {
-		frame_lines = min_fll;
+		frame_lines = min_t(u32, (min_fll + 1U) & ~1U,
+				    AR0521_TOTAL_HEIGHT_MAX & ~1U);
 		ret = ar0521_write_reg(sensor, AR0521_REG_FRAME_LENGTH_LINES,
 				       frame_lines);
 		if (ret)
