@@ -128,6 +128,7 @@ struct sditf_priv {
 	u32 hdr_wrap_line;
 	bool is_toisp_off;
 	bool is_buf_init;
+	bool sensor_ctrls_attached;
 };
 
 extern struct platform_driver rkcif_subdev_driver;
@@ -140,5 +141,6 @@ u32 sditf_get_sof(struct sditf_priv *priv);
 void sditf_set_sof(struct sditf_priv *priv, u32 seq);
 void sditf_get_default_exp(struct sditf_priv *sditf);
 void sditf_unregister_isp(struct sditf_priv *priv);
+void sditf_attach_sensor_ctrls(struct sditf_priv *priv);
 
 #endif

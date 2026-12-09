@@ -33,6 +33,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/math64.h>
 #include <linux/compat.h>
 #include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
@@ -1909,6 +1910,319 @@ static void rkisp_config_default_bls(struct rkisp_device *dev)
 		 bls_val);
 }
 
+#define RKISP_WB_RATIO_MIN		512U
+#define RKISP_WB_RATIO_MAX		4095U
+#define RKISP_WB_DEFAULT_R		1610U
+#define RKISP_WB_DEFAULT_G		1024U
+#define RKISP_WB_DEFAULT_B		2207U
+#define RKISP_GAMMA_MIN_X100		10U
+#define RKISP_GAMMA_MAX_X100		400U
+#define RKISP_GAMMA_DEFAULT_X100	100U
+#define RKISP_GAMMA_POINTS		49U
+
+/*
+ * Precomputed -log2(x_i / 4096) in Q16.16 for ISP39 49-point GAMMA_OUT grid.
+ * Paired with exp2_neg_q16 below, this reproduces powf(x / 4096.0, gamma) * 4095
+ * within <= 1 LSB across gamma in [0.10, 4.00] using pure integer arithmetic.
+ */
+static const u32 rkisp_gamma_neg_log2_q16[RKISP_GAMMA_POINTS] = {
+	0, 786432, 720896, 682560, 655360, 634262, 617024, 602449,
+	589824, 568726, 551488, 536913, 524288, 503190, 485952, 471377,
+	458752, 437654, 420416, 405841, 393216, 372118, 354880, 340305,
+	327680, 306582, 289344, 274769, 262144, 241046, 223808, 209233,
+	196608, 175510, 158272, 143697, 131072, 109974, 92736, 78161,
+	65536, 54400, 44438, 35427, 27200, 19632, 12625, 6102, 0
+};
+
+static const u32 rkisp_exp2_neg_q16[33] = {
+	65536, 64132, 62757, 61413, 60097, 58809, 57549, 56316,
+	55109, 53928, 52773, 51642, 50535, 49452, 48393, 47356,
+	46341, 45348, 44376, 43425, 42495, 41584, 40693, 39821,
+	38968, 38133, 37316, 36516, 35734, 34968, 34219, 33486, 32768
+};
+
+static u16 rkisp_gamma_lut_point(u32 idx, u32 gamma_x100)
+{
+	u32 e_q16, ip, fp, tbl_idx, rem, a, b, frac_q16, val;
+
+	if (idx == 0)
+		return 0;
+	if (idx >= RKISP_GAMMA_POINTS - 1)
+		return 4095;
+
+	e_q16 = (gamma_x100 * rkisp_gamma_neg_log2_q16[idx] + 50U) / 100U;
+	ip = e_q16 >> 16;
+	if (ip >= 13)
+		return 0;
+	fp = e_q16 & 0xFFFFU;
+	tbl_idx = fp >> 11;
+	rem = fp & 0x7FFU;
+	a = rkisp_exp2_neg_q16[tbl_idx];
+	b = rkisp_exp2_neg_q16[tbl_idx + 1];
+	frac_q16 = a - (((a - b) * rem + 1024U) >> 11);
+	val = ((frac_q16 >> ip) * 4095U + 32768U) >> 16;
+	return (u16)min_t(u32, val, 4095U);
+}
+
+static bool rkisp_is_grey_input_fmt(u32 mbus_code)
+{
+	return mbus_code == MEDIA_BUS_FMT_Y8_1X8 ||
+	       mbus_code == MEDIA_BUS_FMT_Y10_1X10 ||
+	       mbus_code == MEDIA_BUS_FMT_Y12_1X12;
+}
+
+static bool rkisp_get_sensor_wb_profile(u32 *bls_out, u32 *white_out,
+					u32 *def_r, u32 *def_g, u32 *def_b)
+{
+	u32 bls_val = 0;
+
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+	bls_val = imx296_get_default_bls_12bit();
+	if (bls_val) {
+		*bls_out = bls_val;
+		*white_out = 4092;
+		*def_r = 1545;
+		*def_g = 1024;
+		*def_b = 2617;
+		return true;
+	}
+#endif
+#if IS_REACHABLE(CONFIG_VIDEO_AR0521)
+	bls_val = ar0521_get_default_bls_12bit();
+	if (bls_val) {
+		*bls_out = bls_val;
+		*white_out = 4095;
+		*def_r = 2061;
+		*def_g = 1024;
+		*def_b = 1347;
+		return true;
+	}
+#endif
+	*bls_out = 0;
+	*white_out = 4095;
+	*def_r = RKISP_WB_DEFAULT_R;
+	*def_g = RKISP_WB_DEFAULT_G;
+	*def_b = RKISP_WB_DEFAULT_B;
+	return false;
+}
+
+static u32 rkisp_ratio_to_awb_gain(u32 ratio, u32 bls, u32 white)
+{
+	u32 val;
+
+	if (bls > 0 && bls < white) {
+		u32 eff = white - bls;
+
+		val = (u32)DIV_ROUND_CLOSEST_ULL((u64)ratio * 256ULL * 4095ULL,
+						 (u64)eff * 1024ULL);
+	} else {
+		val = DIV_ROUND_CLOSEST(ratio * 256U, 1024U);
+	}
+	return clamp_t(u32, val, 1U, 0x3FFU);
+}
+
+void rkisp_sync_sensor_wb_defaults(struct rkisp_device *dev)
+{
+	struct rkisp_isp_subdev *isp_sdev;
+	u32 bls = 0, white = 4095, def_r = 0, def_g = 0, def_b = 0;
+
+	if (!dev)
+		return;
+	isp_sdev = &dev->isp_sdev;
+	if (isp_sdev->wb_defaults_synced)
+		return;
+	if (!rkisp_get_sensor_wb_profile(&bls, &white, &def_r, &def_g, &def_b))
+		return;
+
+	mutex_lock(isp_sdev->ctrl_handler.lock);
+	if (!isp_sdev->wb_defaults_synced) {
+		if (isp_sdev->red_balance_ctrl)
+			isp_sdev->red_balance_ctrl->default_value = def_r;
+		if (isp_sdev->green_balance_ctrl)
+			isp_sdev->green_balance_ctrl->default_value = def_g;
+		if (isp_sdev->blue_balance_ctrl)
+			isp_sdev->blue_balance_ctrl->default_value = def_b;
+
+		if (!isp_sdev->wb_user_modified) {
+			isp_sdev->wb_red = def_r;
+			isp_sdev->wb_green = def_g;
+			isp_sdev->wb_blue = def_b;
+			if (isp_sdev->red_balance_ctrl) {
+				isp_sdev->red_balance_ctrl->val = def_r;
+				isp_sdev->red_balance_ctrl->cur.val = def_r;
+			}
+			if (isp_sdev->green_balance_ctrl) {
+				isp_sdev->green_balance_ctrl->val = def_g;
+				isp_sdev->green_balance_ctrl->cur.val = def_g;
+			}
+			if (isp_sdev->blue_balance_ctrl) {
+				isp_sdev->blue_balance_ctrl->val = def_b;
+				isp_sdev->blue_balance_ctrl->cur.val = def_b;
+			}
+		}
+		isp_sdev->wb_defaults_synced = true;
+		dev_info(dev->dev,
+			 "synced sensor WB defaults: r=%u g=%u b=%u (bls=%u)\n",
+			 def_r, def_g, def_b, bls);
+	}
+	mutex_unlock(isp_sdev->ctrl_handler.lock);
+}
+
+static void rkisp_apply_v4l2_wb(struct rkisp_device *dev, bool is_live)
+{
+	struct rkisp_isp_subdev *isp_sdev = &dev->isp_sdev;
+	u32 bls = 0, white = 4095, def_r = 0, def_g = 0, def_b = 0;
+	u32 val_r, val_g, val_b, reg_g, reg_rb, isp_ctrl;
+
+	if (dev->isp_ver < ISP_V30 || dev->params_vdev.is_first_cfg)
+		return;
+	if (isp_sdev->out_fmt.fmt_type == FMT_BAYER ||
+	    rkisp_is_grey_input_fmt(isp_sdev->in_fmt.mbus_code))
+		return;
+
+	rkisp_get_sensor_wb_profile(&bls, &white, &def_r, &def_g, &def_b);
+	val_r = rkisp_ratio_to_awb_gain(isp_sdev->wb_red, bls, white);
+	val_g = rkisp_ratio_to_awb_gain(isp_sdev->wb_green, bls, white);
+	val_b = rkisp_ratio_to_awb_gain(isp_sdev->wb_blue, bls, white);
+	reg_g = (val_g << 16) | val_g;
+	reg_rb = (val_r << 16) | val_b;
+
+	rkisp_unite_write(dev, ISP3X_ISP_AWB_GAIN0_G, reg_g, is_live);
+	rkisp_unite_write(dev, ISP3X_ISP_AWB_GAIN0_RB, reg_rb, is_live);
+	rkisp_unite_write(dev, ISP3X_ISP_AWB_GAIN1_G, reg_g, is_live);
+	rkisp_unite_write(dev, ISP3X_ISP_AWB_GAIN1_RB, reg_rb, is_live);
+	rkisp_unite_write(dev, ISP3X_ISP_AWB_GAIN2_G, reg_g, is_live);
+	rkisp_unite_write(dev, ISP3X_ISP_AWB_GAIN2_RB, reg_rb, is_live);
+
+	if (is_live) {
+		isp_ctrl = rkisp_read(dev, CIF_ISP_CTRL, true);
+		isp_ctrl |= CIF_ISP_CTRL_ISP_AWB_ENA |
+			    CIF_ISP_CTRL_ISP_CFG_UPD_PERMANENT |
+			    CIF_ISP_CTRL_ISP_GEN_CFG_UPD;
+		rkisp_unite_write(dev, CIF_ISP_CTRL, isp_ctrl, true);
+		rkisp_clear_reg_cache_bits(dev, CIF_ISP_CTRL,
+					    CIF_ISP_CTRL_ISP_GEN_CFG_UPD |
+					    CIF_ISP_CTRL_ISP_CFG_UPD);
+	} else {
+		isp_ctrl = rkisp_read_reg_cache(dev, CIF_ISP_CTRL);
+		isp_ctrl |= CIF_ISP_CTRL_ISP_AWB_ENA;
+		rkisp_unite_write(dev, CIF_ISP_CTRL, isp_ctrl, false);
+	}
+}
+
+static void rkisp_apply_v4l2_gamma(struct rkisp_device *dev, bool is_live)
+{
+	struct rkisp_isp_subdev *isp_sdev = &dev->isp_sdev;
+	u32 gamma_x100 = isp_sdev->gamma_x100;
+	u32 isp_ctrl;
+	int i;
+
+	if (dev->isp_ver < ISP_V30 || dev->params_vdev.is_first_cfg)
+		return;
+	if (isp_sdev->out_fmt.fmt_type == FMT_BAYER)
+		return;
+
+	if (gamma_x100 == 100) {
+		rkisp_unite_write(dev, ISP3X_GAMMA_OUT_CTRL, 0, is_live);
+	} else {
+		rkisp_unite_write(dev, ISP3X_GAMMA_OUT_CTRL,
+				  ISP3X_GAMMA_OUT_EN | ISP3X_GAMMA_OUT_FINALX4_DENSE,
+				  is_live);
+		rkisp_unite_write(dev, ISP3X_GAMMA_OUT_OFFSET, 0, is_live);
+		for (i = 0; i < 24; i++) {
+			u16 y0 = rkisp_gamma_lut_point(2 * i, gamma_x100);
+			u16 y1 = rkisp_gamma_lut_point(2 * i + 1, gamma_x100);
+
+			rkisp_unite_write(dev, ISP3X_GAMMA_OUT_Y0 + i * 4,
+					  ((u32)y0 & 0xFFFU) | (((u32)y1 & 0xFFFU) << 16),
+					  is_live);
+		}
+		rkisp_unite_write(dev, ISP3X_GAMMA_OUT_Y24,
+				  rkisp_gamma_lut_point(48, gamma_x100) & 0xFFFU,
+				  is_live);
+	}
+
+	if (is_live) {
+		isp_ctrl = rkisp_read(dev, CIF_ISP_CTRL, true);
+		isp_ctrl |= CIF_ISP_CTRL_ISP_CFG_UPD_PERMANENT |
+			    CIF_ISP_CTRL_ISP_GEN_CFG_UPD;
+		rkisp_unite_write(dev, CIF_ISP_CTRL, isp_ctrl, true);
+		rkisp_clear_reg_cache_bits(dev, CIF_ISP_CTRL,
+					    CIF_ISP_CTRL_ISP_GEN_CFG_UPD |
+					    CIF_ISP_CTRL_ISP_CFG_UPD);
+	}
+}
+
+static int rkisp_isp_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct rkisp_isp_subdev *isp_sdev =
+		container_of(ctrl->handler, struct rkisp_isp_subdev, ctrl_handler);
+	struct rkisp_device *dev =
+		container_of(isp_sdev, struct rkisp_device, isp_sdev);
+	struct device *pm_dev;
+	bool is_wb = false;
+	int pm_ret;
+
+	switch (ctrl->id) {
+	case V4L2_CID_RED_BALANCE:
+		isp_sdev->wb_red = (u32)ctrl->val;
+		isp_sdev->wb_user_modified = true;
+		is_wb = true;
+		break;
+	case V4L2_CID_RKISP_GREEN_BALANCE:
+		isp_sdev->wb_green = (u32)ctrl->val;
+		isp_sdev->wb_user_modified = true;
+		is_wb = true;
+		break;
+	case V4L2_CID_BLUE_BALANCE:
+		isp_sdev->wb_blue = (u32)ctrl->val;
+		isp_sdev->wb_user_modified = true;
+		is_wb = true;
+		break;
+	case V4L2_CID_GAMMA:
+		isp_sdev->gamma_x100 = (u32)ctrl->val;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (!(dev->isp_state & ISP_START) || dev->is_suspend ||
+	    !dev->hw_dev || !dev->hw_dev->base_addr ||
+	    dev->params_vdev.is_first_cfg)
+		return 0;
+
+	pm_dev = dev->hw_dev->dev ? dev->hw_dev->dev : dev->dev;
+	pm_ret = pm_runtime_get_sync(pm_dev);
+	if (pm_ret < 0) {
+		pm_runtime_put_noidle(pm_dev);
+		return 0;
+	}
+
+	if ((dev->isp_state & ISP_START) && !dev->is_suspend) {
+		if (is_wb)
+			rkisp_apply_v4l2_wb(dev, true);
+		else
+			rkisp_apply_v4l2_gamma(dev, true);
+	}
+	pm_runtime_put_sync(pm_dev);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops rkisp_isp_ctrl_ops = {
+	.s_ctrl = rkisp_isp_s_ctrl,
+};
+
+static const struct v4l2_ctrl_config rkisp_green_balance_cfg = {
+	.ops = &rkisp_isp_ctrl_ops,
+	.id = V4L2_CID_RKISP_GREEN_BALANCE,
+	.name = "Green Balance",
+	.type = V4L2_CTRL_TYPE_INTEGER,
+	.min = RKISP_WB_RATIO_MIN,
+	.max = RKISP_WB_RATIO_MAX,
+	.step = 1,
+	.def = RKISP_WB_DEFAULT_G,
+};
+
 static void rkisp_config_color_space(struct rkisp_device *dev)
 {
 	u32 val = 0;
@@ -2316,6 +2630,9 @@ static int rkisp_config_isp(struct rkisp_device *dev)
 	} else {
 		rkisp_config_color_space(dev);
 		rkisp_config_default_bls(dev);
+		rkisp_sync_sensor_wb_defaults(dev);
+		rkisp_apply_v4l2_wb(dev, false);
+		rkisp_apply_v4l2_gamma(dev, false);
 		rkisp_params_first_cfg(&dev->params_vdev, in_fmt,
 				       dev->isp_sdev.quantization);
 		rkisp_stats_first_ddr_config(&dev->stats_vdev);
@@ -4936,10 +5253,44 @@ int rkisp_register_isp_subdev(struct rkisp_device *isp_dev,
 	sd->owner = THIS_MODULE;
 	v4l2_set_subdevdata(sd, isp_dev);
 
+	isp_sdev->wb_red = RKISP_WB_DEFAULT_R;
+	isp_sdev->wb_green = RKISP_WB_DEFAULT_G;
+	isp_sdev->wb_blue = RKISP_WB_DEFAULT_B;
+	isp_sdev->gamma_x100 = RKISP_GAMMA_DEFAULT_X100;
+	ret = v4l2_ctrl_handler_init(&isp_sdev->ctrl_handler, 4);
+	if (ret) {
+		v4l2_err(v4l2_dev, "Failed to init isp ctrl handler %d\n", ret);
+		goto err_cleanup_media_entity;
+	}
+	isp_sdev->red_balance_ctrl =
+		v4l2_ctrl_new_std(&isp_sdev->ctrl_handler, &rkisp_isp_ctrl_ops,
+				  V4L2_CID_RED_BALANCE, RKISP_WB_RATIO_MIN,
+				  RKISP_WB_RATIO_MAX, 1, RKISP_WB_DEFAULT_R);
+	isp_sdev->green_balance_ctrl =
+		v4l2_ctrl_new_custom(&isp_sdev->ctrl_handler,
+				     &rkisp_green_balance_cfg, NULL);
+	isp_sdev->blue_balance_ctrl =
+		v4l2_ctrl_new_std(&isp_sdev->ctrl_handler, &rkisp_isp_ctrl_ops,
+				  V4L2_CID_BLUE_BALANCE, RKISP_WB_RATIO_MIN,
+				  RKISP_WB_RATIO_MAX, 1, RKISP_WB_DEFAULT_B);
+	isp_sdev->gamma_ctrl =
+		v4l2_ctrl_new_std(&isp_sdev->ctrl_handler, &rkisp_isp_ctrl_ops,
+				  V4L2_CID_GAMMA, RKISP_GAMMA_MIN_X100,
+				  RKISP_GAMMA_MAX_X100, 1,
+				  RKISP_GAMMA_DEFAULT_X100);
+	if (isp_sdev->ctrl_handler.error) {
+		ret = isp_sdev->ctrl_handler.error;
+		v4l2_err(v4l2_dev, "Failed to add isp controls %d\n", ret);
+		v4l2_ctrl_handler_free(&isp_sdev->ctrl_handler);
+		goto err_cleanup_media_entity;
+	}
+	sd->ctrl_handler = &isp_sdev->ctrl_handler;
+
 	sd->grp_id = GRP_ID_ISP;
 	ret = v4l2_device_register_subdev(v4l2_dev, sd);
 	if (ret < 0) {
 		v4l2_err(sd, "Failed to register isp subdev\n");
+		v4l2_ctrl_handler_free(&isp_sdev->ctrl_handler);
 		goto err_cleanup_media_entity;
 	}
 
@@ -4965,6 +5316,7 @@ void rkisp_unregister_isp_subdev(struct rkisp_device *isp_dev)
 
 	kfifo_free(&isp_dev->rdbk_kfifo);
 	v4l2_device_unregister_subdev(sd);
+	v4l2_ctrl_handler_free(&isp_dev->isp_sdev.ctrl_handler);
 	media_entity_cleanup(&sd->entity);
 }
 

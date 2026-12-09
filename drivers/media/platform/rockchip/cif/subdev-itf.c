@@ -277,6 +277,7 @@ static int sditf_get_fmt(struct v4l2_subdev *sd,
 			if (ret)
 				return ret;
 		}
+		sditf_attach_sensor_ctrls(priv);
 	} else {
 		fmt->which = V4L2_SUBDEV_FORMAT_ACTIVE;
 		fmt->pad = 0;
@@ -1691,6 +1692,54 @@ static int rkcif_sditf_get_ctrl(struct v4l2_ctrl *ctrl)
 static const struct v4l2_ctrl_ops rkcif_sditf_ctrl_ops = {
 	.g_volatile_ctrl = rkcif_sditf_get_ctrl,
 };
+
+static bool sditf_sensor_ctrl_filter(const struct v4l2_ctrl *ctrl)
+{
+	return ctrl->id != V4L2_CID_PIXEL_RATE;
+}
+
+void sditf_attach_sensor_ctrls(struct sditf_priv *priv)
+{
+	struct v4l2_subdev *sensor_sd;
+	struct v4l2_ctrl_handler *dst;
+	int ret;
+
+	if (!priv || !priv->cif_dev)
+		return;
+
+	mutex_lock(&priv->mutex);
+	if (priv->sensor_ctrls_attached)
+		goto out_unlock;
+
+	dst = priv->sd.v4l2_dev ? priv->sd.v4l2_dev->ctrl_handler : NULL;
+	if (!dst)
+		goto out_unlock;
+
+	if (!priv->cif_dev->terminal_sensor.sd)
+		rkcif_update_sensor_info(&priv->cif_dev->stream[0]);
+
+	sensor_sd = priv->cif_dev->terminal_sensor.sd;
+	if (!sensor_sd)
+		sensor_sd = priv->sensor_sd;
+	if (!sensor_sd || !sensor_sd->ctrl_handler)
+		goto out_unlock;
+
+	ret = v4l2_ctrl_add_handler(dst, sensor_sd->ctrl_handler,
+				    sditf_sensor_ctrl_filter, true);
+	if (ret) {
+		v4l2_warn(&priv->sd,
+			  "attach sensor ctrls from %s failed: %d\n",
+			  sensor_sd->name, ret);
+		goto out_unlock;
+	}
+
+	priv->sensor_ctrls_attached = true;
+	v4l2_info(&priv->sd, "attached sensor V4L2 controls from %s\n",
+		  sensor_sd->name);
+
+out_unlock:
+	mutex_unlock(&priv->mutex);
+}
 
 void sditf_get_default_exp(struct sditf_priv *sditf)
 {
