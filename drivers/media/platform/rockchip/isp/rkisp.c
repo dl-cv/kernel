@@ -1971,14 +1971,17 @@ static bool rkisp_is_grey_input_fmt(u32 mbus_code)
 	       mbus_code == MEDIA_BUS_FMT_Y12_1X12;
 }
 
-static bool rkisp_get_sensor_wb_profile(u32 *bls_out, u32 *white_out,
+static bool rkisp_get_sensor_wb_profile(struct rkisp_device *dev,
+					u32 *bls_out, u32 *white_out,
 					u32 *def_r, u32 *def_g, u32 *def_b)
 {
+	struct v4l2_subdev *sd = (dev && dev->active_sensor) ? dev->active_sensor->sd : NULL;
+	const char *sd_name = sd ? sd->name : "";
 	u32 bls_val = 0;
 
 #if IS_REACHABLE(CONFIG_VIDEO_IMX296)
 	bls_val = imx296_get_default_bls_12bit();
-	if (bls_val) {
+	if (bls_val && (!sd_name[0] || !strnstr(sd_name, "ar0521", sizeof(sd->name)))) {
 		*bls_out = bls_val;
 		*white_out = 4092;
 		*def_r = 1545;
@@ -1989,7 +1992,7 @@ static bool rkisp_get_sensor_wb_profile(u32 *bls_out, u32 *white_out,
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
 	bls_val = ar0521_get_default_bls_12bit();
-	if (bls_val) {
+	if (bls_val && (!sd_name[0] || !strnstr(sd_name, "imx296", sizeof(sd->name)))) {
 		*bls_out = bls_val;
 		*white_out = 4095;
 		*def_r = 2061;
@@ -2029,13 +2032,9 @@ void rkisp_sync_sensor_wb_defaults(struct rkisp_device *dev)
 	if (!dev)
 		return;
 	isp_sdev = &dev->isp_sdev;
-	if (isp_sdev->wb_defaults_synced)
-		return;
-	if (!rkisp_get_sensor_wb_profile(&bls, &white, &def_r, &def_g, &def_b))
-		return;
-
 	mutex_lock(isp_sdev->ctrl_handler.lock);
-	if (!isp_sdev->wb_defaults_synced) {
+	if (!isp_sdev->wb_defaults_synced &&
+	    rkisp_get_sensor_wb_profile(dev, &bls, &white, &def_r, &def_g, &def_b)) {
 		if (isp_sdev->red_balance_ctrl)
 			isp_sdev->red_balance_ctrl->default_value = def_r;
 		if (isp_sdev->green_balance_ctrl)
@@ -2072,6 +2071,7 @@ static void rkisp_apply_v4l2_wb(struct rkisp_device *dev, bool is_live)
 {
 	struct rkisp_isp_subdev *isp_sdev = &dev->isp_sdev;
 	u32 bls = 0, white = 4095, def_r = 0, def_g = 0, def_b = 0;
+	u32 wb_r, wb_g, wb_b;
 	u32 val_r, val_g, val_b, reg_g, reg_rb, isp_ctrl;
 
 	if (dev->isp_ver < ISP_V30 || dev->params_vdev.is_first_cfg)
@@ -2080,10 +2080,18 @@ static void rkisp_apply_v4l2_wb(struct rkisp_device *dev, bool is_live)
 	    rkisp_is_grey_input_fmt(isp_sdev->in_fmt.mbus_code))
 		return;
 
-	rkisp_get_sensor_wb_profile(&bls, &white, &def_r, &def_g, &def_b);
-	val_r = rkisp_ratio_to_awb_gain(isp_sdev->wb_red, bls, white);
-	val_g = rkisp_ratio_to_awb_gain(isp_sdev->wb_green, bls, white);
-	val_b = rkisp_ratio_to_awb_gain(isp_sdev->wb_blue, bls, white);
+	if (!is_live)
+		mutex_lock(isp_sdev->ctrl_handler.lock);
+	wb_r = isp_sdev->wb_red;
+	wb_g = isp_sdev->wb_green;
+	wb_b = isp_sdev->wb_blue;
+	if (!is_live)
+		mutex_unlock(isp_sdev->ctrl_handler.lock);
+
+	rkisp_get_sensor_wb_profile(dev, &bls, &white, &def_r, &def_g, &def_b);
+	val_r = rkisp_ratio_to_awb_gain(wb_r, bls, white);
+	val_g = rkisp_ratio_to_awb_gain(wb_g, bls, white);
+	val_b = rkisp_ratio_to_awb_gain(wb_b, bls, white);
 	reg_g = (val_g << 16) | val_g;
 	reg_rb = (val_r << 16) | val_b;
 
@@ -2113,7 +2121,7 @@ static void rkisp_apply_v4l2_wb(struct rkisp_device *dev, bool is_live)
 static void rkisp_apply_v4l2_gamma(struct rkisp_device *dev, bool is_live)
 {
 	struct rkisp_isp_subdev *isp_sdev = &dev->isp_sdev;
-	u32 gamma_x100 = isp_sdev->gamma_x100;
+	u32 gamma_x100;
 	u32 isp_ctrl;
 	int i;
 
@@ -2121,6 +2129,12 @@ static void rkisp_apply_v4l2_gamma(struct rkisp_device *dev, bool is_live)
 		return;
 	if (isp_sdev->out_fmt.fmt_type == FMT_BAYER)
 		return;
+
+	if (!is_live)
+		mutex_lock(isp_sdev->ctrl_handler.lock);
+	gamma_x100 = isp_sdev->gamma_x100;
+	if (!is_live)
+		mutex_unlock(isp_sdev->ctrl_handler.lock);
 
 	if (gamma_x100 == 100) {
 		rkisp_unite_write(dev, ISP3X_GAMMA_OUT_CTRL, 0, is_live);
@@ -2160,6 +2174,7 @@ static int rkisp_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	struct rkisp_device *dev =
 		container_of(isp_sdev, struct rkisp_device, isp_sdev);
 	struct device *pm_dev;
+	unsigned long flags;
 	bool is_wb = false;
 	int pm_ret;
 
@@ -2186,7 +2201,7 @@ static int rkisp_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		return -EINVAL;
 	}
 
-	if (!(dev->isp_state & ISP_START) || dev->is_suspend ||
+	if (!(READ_ONCE(dev->isp_state) & ISP_START) || READ_ONCE(dev->is_suspend) ||
 	    !dev->hw_dev || !dev->hw_dev->base_addr ||
 	    dev->params_vdev.is_first_cfg)
 		return 0;
@@ -2198,12 +2213,14 @@ static int rkisp_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
-	if ((dev->isp_state & ISP_START) && !dev->is_suspend) {
+	spin_lock_irqsave(&dev->hw_dev->rdbk_lock, flags);
+	if ((READ_ONCE(dev->isp_state) & ISP_START) && !READ_ONCE(dev->is_suspend)) {
 		if (is_wb)
 			rkisp_apply_v4l2_wb(dev, true);
 		else
 			rkisp_apply_v4l2_gamma(dev, true);
 	}
+	spin_unlock_irqrestore(&dev->hw_dev->rdbk_lock, flags);
 	pm_runtime_put_sync(pm_dev);
 	return 0;
 }
@@ -5291,6 +5308,7 @@ int rkisp_register_isp_subdev(struct rkisp_device *isp_dev,
 	if (ret < 0) {
 		v4l2_err(sd, "Failed to register isp subdev\n");
 		v4l2_ctrl_handler_free(&isp_sdev->ctrl_handler);
+		sd->ctrl_handler = NULL;
 		goto err_cleanup_media_entity;
 	}
 

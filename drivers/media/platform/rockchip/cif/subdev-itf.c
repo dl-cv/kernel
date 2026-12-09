@@ -1593,6 +1593,16 @@ static const struct v4l2_subdev_ops sditf_subdev_ops = {
 	.pad = &sditf_subdev_pad_ops,
 };
 
+static int sditf_registered(struct v4l2_subdev *sd)
+{
+	sditf_attach_sensor_ctrls(to_sditf_priv(sd));
+	return 0;
+}
+
+static const struct v4l2_subdev_internal_ops sditf_internal_ops = {
+	.registered = sditf_registered,
+};
+
 static int rkcif_sditf_attach_cifdev(struct sditf_priv *sditf)
 {
 	struct device_node *np;
@@ -1954,6 +1964,7 @@ static int rkcif_subdev_probe(struct platform_device *pdev)
 
 	sd = &priv->sd;
 	v4l2_subdev_init(sd, &sditf_subdev_ops);
+	sd->internal_ops = &sditf_internal_ops;
 	sd->owner = THIS_MODULE;
 	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
 	snprintf(sd->name, sizeof(sd->name), "rockchip-cif-sditf");
