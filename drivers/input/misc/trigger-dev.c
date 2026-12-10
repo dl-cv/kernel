@@ -57,6 +57,12 @@ enum trigger_dev_result_led {
 	TRIGGER_DEV_RESULT_NG,
 };
 
+struct trigger_dev_line_event {
+	u64	seq;
+	u64	ts_ns;
+	u8	level;
+};
+
 struct trigger_dev {
 	struct device		*dev;
 	struct gpio_desc	*input_gpiod;
@@ -125,11 +131,21 @@ struct trigger_dev {
 	atomic64_t		glitch_dropped_count;
 	u32			max_pending;
 	u64			last_irq_ns;
+
+	/* Line0 edge event ring buffer for real-time monitoring */
+	raw_spinlock_t		event_lock;
+	struct trigger_dev_line_event *event_ring;
+	u64			event_seq;
+	u32			event_count;
+	s8			event_last_level;
+	struct work_struct	line_event_notify_work;
 };
 
 #define TRIGGER_OUTPUT_PULSE_US_DEFAULT	50
 #define TRIGGER_OUTPUT_PULSE_COUNT_DEFAULT	1
 #define TRIGGER_DEV_DEBOUNCE_MAX_US	1000000U
+#define TRIGGER_DEV_EVENT_RING_SIZE	128U
+#define TRIGGER_DEV_EVENT_SHOW_MAX	96U
 
 static const char *trigger_dev_input_mode_name(enum trigger_dev_input_mode mode)
 {
@@ -163,12 +179,51 @@ trigger_dev_irq_type_for_config(struct trigger_dev *tdev,
 				enum trigger_dev_input_mode mode,
 				u32 debounce_us)
 {
-	bool active_low = gpiod_is_active_low(tdev->input_gpiod);
+	return IRQ_TYPE_EDGE_BOTH;
+}
 
-	if (mode == TRIGGER_DEV_INPUT_MODE_BUTTON || debounce_us > 0)
-		return IRQ_TYPE_EDGE_BOTH;
+static void trigger_dev_line_event_notify_work(struct work_struct *work)
+{
+	struct trigger_dev *tdev =
+		container_of(work, struct trigger_dev, line_event_notify_work);
 
-	return active_low ? IRQ_TYPE_EDGE_FALLING : IRQ_TYPE_EDGE_RISING;
+	sysfs_notify(&tdev->dev->kobj, NULL, "line_events");
+	sysfs_notify(&tdev->dev->kobj, NULL, "line_status");
+}
+
+static void trigger_dev_push_line_event_locked(struct trigger_dev *tdev,
+					       u64 ts_ns, u8 level)
+{
+	u64 idx = tdev->event_seq & (TRIGGER_DEV_EVENT_RING_SIZE - 1U);
+
+	if (!tdev->event_ring)
+		return;
+
+	tdev->event_ring[idx].seq = tdev->event_seq;
+	tdev->event_ring[idx].ts_ns = ts_ns;
+	tdev->event_ring[idx].level = level;
+	tdev->event_seq++;
+	if (tdev->event_count < TRIGGER_DEV_EVENT_RING_SIZE)
+		tdev->event_count++;
+	tdev->event_last_level = (s8)level;
+}
+
+static void trigger_dev_record_line_event(struct trigger_dev *tdev, u8 level)
+{
+	unsigned long flags;
+	u64 now_ns = ktime_get_ns();
+	u8 norm_level = level ? 1U : 0U;
+
+	raw_spin_lock_irqsave(&tdev->event_lock, flags);
+	if (tdev->event_count > 0 && tdev->event_last_level == (s8)norm_level) {
+		u64 pulse_ns = now_ns > 1000ULL ? (now_ns - 1000ULL) : now_ns;
+
+		trigger_dev_push_line_event_locked(tdev, pulse_ns, 1U - norm_level);
+	}
+	trigger_dev_push_line_event_locked(tdev, now_ns, norm_level);
+	raw_spin_unlock_irqrestore(&tdev->event_lock, flags);
+
+	schedule_work(&tdev->line_event_notify_work);
 }
 
 static int trigger_dev_refresh_pressed_state(struct trigger_dev *tdev)
@@ -531,6 +586,8 @@ static void trigger_dev_debounce_work(struct work_struct *work)
 		mutex_unlock(&tdev->gate_mutex);
 		return;
 	}
+	if (gpiod_cansleep(tdev->input_gpiod))
+		trigger_dev_record_line_event(tdev, !!val);
 
 	if (READ_ONCE(tdev->input_mode) == TRIGGER_DEV_INPUT_MODE_EDGE) {
 		active = !!val;
@@ -607,11 +664,19 @@ static irqreturn_t trigger_dev_irq(int irq, void *dev_id)
 	enum trigger_dev_input_mode input_mode = READ_ONCE(tdev->input_mode);
 	u32 debounce_us = READ_ONCE(tdev->debounce_us);
 	unsigned long flags;
+	bool cansleep = gpiod_cansleep(tdev->input_gpiod);
+	int raw_val = -1;
 	bool raw_active;
 	int pending;
 
 	tdev->last_irq_ns = ktime_get_ns();
 	atomic64_inc(&tdev->irq_count);
+	if (!cansleep) {
+		raw_val = gpiod_get_value(tdev->input_gpiod);
+		if (raw_val >= 0)
+			trigger_dev_record_line_event(tdev, !!raw_val);
+	}
+
 	if (!READ_ONCE(tdev->enabled)) {
 		atomic64_inc(&tdev->trigger_suppressed_count);
 		atomic64_inc(&tdev->gate_irq_count);
@@ -620,12 +685,18 @@ static irqreturn_t trigger_dev_irq(int irq, void *dev_id)
 
 	if (input_mode == TRIGGER_DEV_INPUT_MODE_EDGE) {
 		if (debounce_us == 0) {
-			pending = atomic_inc_return(&tdev->trigger_pending);
-			if ((u32)pending > tdev->max_pending)
-				tdev->max_pending = pending;
-			schedule_work(&tdev->trigger_work);
-			if (pending > 1)
-				dev_warn(tdev->dev, "触发排队中 pending=%d\n", pending);
+			if (cansleep) {
+				mod_delayed_work(system_wq, &tdev->debounce_work, 0);
+				return IRQ_HANDLED;
+			}
+			if (raw_val > 0) {
+				pending = atomic_inc_return(&tdev->trigger_pending);
+				if ((u32)pending > tdev->max_pending)
+					tdev->max_pending = pending;
+				schedule_work(&tdev->trigger_work);
+				if (pending > 1)
+					dev_warn(tdev->dev, "触发排队中 pending=%d\n", pending);
+			}
 			return IRQ_HANDLED;
 		}
 
@@ -843,10 +914,17 @@ static int trigger_dev_probe(struct platform_device *pdev)
 	input_set_drvdata(tdev->input, tdev);
 
 	raw_spin_lock_init(&tdev->debounce_lock);
+	raw_spin_lock_init(&tdev->event_lock);
+	tdev->event_ring = devm_kcalloc(dev, TRIGGER_DEV_EVENT_RING_SIZE,
+					sizeof(*tdev->event_ring), GFP_KERNEL);
+	if (!tdev->event_ring)
+		return -ENOMEM;
+	tdev->event_last_level = -1;
 	hrtimer_init(&tdev->debounce_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
 	tdev->debounce_timer.function = trigger_dev_debounce_hrtimer_cb;
 	INIT_DELAYED_WORK(&tdev->debounce_work, trigger_dev_debounce_work);
 	INIT_WORK(&tdev->trigger_work, trigger_dev_trigger_work);
+	INIT_WORK(&tdev->line_event_notify_work, trigger_dev_line_event_notify_work);
 	mutex_init(&tdev->config_mutex);
 	mutex_init(&tdev->gate_mutex);
 	tdev->enabled = true;
@@ -864,6 +942,7 @@ static int trigger_dev_probe(struct platform_device *pdev)
 	ret = trigger_dev_refresh_pressed_state(tdev);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read initial gpio state\n");
+	tdev->event_last_level = tdev->pressed ? 1 : 0;
 
 	ret = input_register_device(tdev->input);
 	if (ret)
@@ -1246,6 +1325,54 @@ static ssize_t line_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(line_status);
 
+/* Sysfs: line_events (now_ns=<ns> level=<0|1|-1> seq=<next_seq> + ring events) */
+static ssize_t line_events_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct trigger_dev *tdev = dev_get_drvdata(dev);
+	struct trigger_dev_line_event *snap;
+	unsigned long flags;
+	u32 total = 0;
+	u64 seq = 0;
+	u64 start_seq;
+	u64 now_ns;
+	int cur_val;
+	int len;
+	u32 i;
+
+	snap = kmalloc_array(TRIGGER_DEV_EVENT_SHOW_MAX, sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
+
+	raw_spin_lock_irqsave(&tdev->event_lock, flags);
+	seq = tdev->event_seq;
+	total = min_t(u32, tdev->event_count, TRIGGER_DEV_EVENT_SHOW_MAX);
+	start_seq = seq - total;
+	for (i = 0; i < total; i++) {
+		u64 idx = (start_seq + i) & (TRIGGER_DEV_EVENT_RING_SIZE - 1U);
+
+		snap[i] = tdev->event_ring[idx];
+	}
+	raw_spin_unlock_irqrestore(&tdev->event_lock, flags);
+
+	cur_val = gpiod_get_value_cansleep(tdev->input_gpiod);
+	cur_val = cur_val < 0 ? -1 : !!cur_val;
+	now_ns = ktime_get_ns();
+
+	len = sysfs_emit(buf, "now_ns=%llu level=%d seq=%llu\n",
+			 now_ns, cur_val, seq);
+	for (i = 0; i < total; i++) {
+		if (len >= PAGE_SIZE - 64)
+			break;
+		len += sysfs_emit_at(buf, len, "%llu %llu %u\n",
+				   snap[i].seq, snap[i].ts_ns, snap[i].level);
+	}
+
+	kfree(snap);
+	return len;
+}
+static DEVICE_ATTR_RO(line_events);
+
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct trigger_dev *tdev = dev_get_drvdata(dev);
@@ -1275,6 +1402,7 @@ static struct attribute *trigger_dev_attrs[] = {
 	&dev_attr_input_mode.attr,
 	&dev_attr_debounce_us.attr,
 	&dev_attr_line_status.attr,
+	&dev_attr_line_events.attr,
 	&dev_attr_mode.attr,
 	&dev_attr_pulse_count.attr,
 	&dev_attr_pulse_interval_us.attr,
@@ -1294,6 +1422,7 @@ static int trigger_dev_remove(struct platform_device *pdev)
 		hrtimer_cancel(&tdev->debounce_timer);
 		cancel_delayed_work_sync(&tdev->debounce_work);
 		cancel_work_sync(&tdev->trigger_work);
+		cancel_work_sync(&tdev->line_event_notify_work);
 	}
 
 	return 0;
