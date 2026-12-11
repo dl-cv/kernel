@@ -2252,6 +2252,11 @@ static int subdev_notifier_complete(struct v4l2_async_notifier *notifier)
 	if (ret < 0)
 		goto unregister_lvds;
 
+	for (index = 0; index < dev->sditf_cnt; index++) {
+		if (dev->sditf[index])
+			sditf_attach_sensor_ctrls(dev->sditf[index]);
+	}
+
 	if (!dev->is_camera_over_bridge && !completion_done(&dev->cmpl_ntf))
 		complete(&dev->cmpl_ntf);
 	v4l2_info(&dev->v4l2_dev, "Async subdev notifier completed\n");

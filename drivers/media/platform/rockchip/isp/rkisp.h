@@ -39,6 +39,7 @@
 #include <linux/kfifo.h>
 #include <linux/platform_device.h>
 #include <linux/rk-camera-module.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include "common.h"
 #include "isp_ispp.h"
@@ -144,7 +145,22 @@ struct rkisp_isp_subdev {
 	enum v4l2_colorspace colorspace;
 	u64 frm_timestamp;
 	struct frame_debug_info dbg;
+	struct v4l2_ctrl *red_balance_ctrl;
+	struct v4l2_ctrl *green_balance_ctrl;
+	struct v4l2_ctrl *blue_balance_ctrl;
+	struct v4l2_ctrl *gamma_ctrl;
+	u32 wb_red;
+	u32 wb_green;
+	u32 wb_blue;
+	u32 gamma_x100;
+	bool wb_user_modified;
+	bool wb_defaults_synced;
 };
+
+#ifndef V4L2_CID_USER_RKISP_BASE
+#define V4L2_CID_USER_RKISP_BASE	(V4L2_CID_USER_BASE + 0x11c0)
+#endif
+#define V4L2_CID_RKISP_GREEN_BALANCE	(V4L2_CID_USER_RKISP_BASE + 0x1)
 
 struct rkisp_emd_data {
 	struct kfifo mipi_kfifo;
@@ -181,6 +197,8 @@ int rkisp_align_sensor_resolution(struct rkisp_device *dev,
 struct media_pad *rkisp_media_entity_remote_pad(struct media_pad *pad);
 
 int rkisp_update_sensor_info(struct rkisp_device *dev);
+
+void rkisp_sync_sensor_wb_defaults(struct rkisp_device *dev);
 
 u32 rkisp_mbus_pixelcode_to_v4l2(u32 pixelcode);
 
