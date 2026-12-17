@@ -146,6 +146,7 @@ struct trigger_dev {
 
 	/* Debug stats */
 	atomic64_t		irq_count;
+	atomic64_t		trigger_started_count;
 	atomic64_t		trigger_ok_count;
 	atomic64_t		trigger_fail_count;
 	atomic64_t		trigger_suppressed_count;
@@ -817,6 +818,8 @@ static void trigger_dev_trigger_work(struct work_struct *work)
 		use_gpio = tdev->mode_use_gpio && tdev->output_gpiod;
 		mutex_unlock(&tdev->mode_mutex);
 
+		atomic64_inc(&tdev->trigger_started_count);
+
 		if (use_gpio)
 			ret = trigger_dev_pulse_output(tdev);
 		else if (tdev->trigger_path)
@@ -1366,6 +1369,7 @@ static int trigger_dev_probe(struct platform_device *pdev)
 	tdev->enabled = true;
 	atomic_set(&tdev->trigger_pending, 0);
 	atomic64_set(&tdev->irq_count, 0);
+	atomic64_set(&tdev->trigger_started_count, 0);
 	atomic64_set(&tdev->trigger_ok_count, 0);
 	atomic64_set(&tdev->trigger_fail_count, 0);
 	atomic64_set(&tdev->trigger_suppressed_count, 0);
@@ -1935,7 +1939,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 	u64 ago_us = tdev->last_irq_ns ? div_u64(now - tdev->last_irq_ns, 1000) : 0;
 
 	return sysfs_emit(buf,
-			  "enabled=%d irq=%lld ok=%lld fail=%lld suppressed=%lld pending=%d max_pending=%u last_irq_ago_us=%llu input_mode=%s debounce_ms=%u gate_irq=%lld gate_pending_dropped=%lld debounce_us=%u glitch_dropped=%lld holdoff_us=%u holdoff_dropped=%lld activation=%s line_inverter=%d trigger_delay_us=%u\n",
+			  "enabled=%d irq=%lld ok=%lld fail=%lld suppressed=%lld pending=%d max_pending=%u last_irq_ago_us=%llu input_mode=%s debounce_ms=%u gate_irq=%lld gate_pending_dropped=%lld debounce_us=%u glitch_dropped=%lld holdoff_us=%u holdoff_dropped=%lld activation=%s line_inverter=%d trigger_delay_us=%u started=%lld\n",
 			  READ_ONCE(tdev->enabled),
 			  atomic64_read(&tdev->irq_count),
 			  atomic64_read(&tdev->trigger_ok_count),
@@ -1954,7 +1958,8 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			  atomic64_read(&tdev->holdoff_dropped_count),
 			  trigger_dev_activation_name(READ_ONCE(tdev->trigger_activation)),
 			  READ_ONCE(tdev->line_inverter) ? 1 : 0,
-			  READ_ONCE(tdev->trigger_delay_us));
+			  READ_ONCE(tdev->trigger_delay_us),
+			  atomic64_read(&tdev->trigger_started_count));
 }
 static DEVICE_ATTR_RO(stats);
 
