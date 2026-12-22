@@ -804,10 +804,14 @@ static u32 ar0521_mbus_code(const struct ar0521 *sensor)
 	return ar0521_mbus_codes[i];
 }
 
+/*
+ * V4L2 default queries reuse p_new (ctrl->val). Outside the control's
+ * own setter, restore timings from the committed value in p_cur.
+ */
 static u32 ar0521_total_width_locked(const struct ar0521 *sensor)
 {
 	u32 width = sensor->format.width;
-	u32 hblank = sensor->hblank ? sensor->hblank->val :
+	u32 hblank = sensor->hblank ? sensor->hblank->cur.val :
 				      AR0521_WIDTH_BLANKING_MIN;
 
 	return max(width + hblank, AR0521_TOTAL_WIDTH_MIN);
@@ -816,7 +820,7 @@ static u32 ar0521_total_width_locked(const struct ar0521 *sensor)
 static u32 ar0521_total_height_locked(const struct ar0521 *sensor)
 {
 	u32 height = sensor->format.height;
-	u32 vblank = sensor->vblank ? sensor->vblank->val :
+	u32 vblank = sensor->vblank ? sensor->vblank->cur.val :
 				      AR0521_HEIGHT_BLANKING_MIN;
 
 	return min_t(u32, height + vblank, AR0521_TOTAL_HEIGHT_MAX);
@@ -1058,7 +1062,7 @@ static int ar0521_set_geometry(struct ar0521 *sensor)
 	u16 width = sensor->format.width;
 	u16 height = sensor->format.height;
 	u16 total_width = ar0521_total_width_locked(sensor);
-	u16 total_height = height + (sensor->vblank ? sensor->vblank->val :
+	u16 total_height = height + (sensor->vblank ? sensor->vblank->cur.val :
 						      AR0521_HEIGHT_BLANKING_MIN);
 	__be16 regs[] = {
 		be(AR0521_REG_FRAME_LENGTH_LINES),
@@ -1249,7 +1253,7 @@ static int ar0521_apply_exposure_locked(struct ar0521 *sensor,
 					enum ar0521_op_mode mode,
 					u32 exposure_us)
 {
-	u32 vblank = sensor->vblank ? sensor->vblank->val :
+	u32 vblank = sensor->vblank ? sensor->vblank->cur.val :
 				      AR0521_HEIGHT_BLANKING_MIN;
 
 	return ar0521_apply_exposure_for_vblank_locked(sensor, mode, vblank,
@@ -1285,7 +1289,7 @@ static int ar0521_read_timing_locked(struct ar0521 *sensor,
 				     AR0521_PIXEL_RATE);
 	*exposure_us = DIV_ROUND_UP_ULL((u64)line_length * integration_lines * scale,
 					AR0521_PIXEL_RATE);
-	*exposure_us = max_t(u64, *exposure_us, sensor->exposure->val);
+	*exposure_us = max_t(u64, *exposure_us, sensor->exposure->cur.val);
 	return 0;
 }
 
@@ -1420,7 +1424,7 @@ static int ar0521_enter_slave_locked(struct ar0521 *sensor)
 	ret = ar0521_config_grr_seq_trigger_locked(sensor);
 	if (ret)
 		goto rollback;
-	ret = ar0521_apply_grr_timing_locked(sensor, sensor->exposure->val);
+	ret = ar0521_apply_grr_timing_locked(sensor, sensor->exposure->cur.val);
 	if (ret)
 		goto rollback;
 	if (!sensor->grr_rearm) {
@@ -1504,26 +1508,26 @@ static int ar0521_restore_ctrls_for_mode_locked(struct ar0521 *sensor,
 	if (ret)
 		return ret;
 
-	ret = ar0521_apply_analog_gain_locked(sensor, sensor->anal_gain->val);
+	ret = ar0521_apply_analog_gain_locked(sensor, sensor->anal_gain->cur.val);
 	if (ret)
 		goto out;
 	ret = ar0521_apply_flip_locked(sensor);
 	if (ret)
 		goto out;
 	ret = ar0521_apply_test_pattern_locked(sensor,
-					       sensor->test_pattern->val);
+					       sensor->test_pattern->cur.val);
 	if (ret)
 		goto out;
 	ret = ar0521_set_geometry(sensor);
 	if (ret)
 		goto out;
 	ar0521_update_exposure_range_locked(sensor, mode,
-					    sensor->vblank->val);
-	ret = ar0521_apply_vblank_locked(sensor, sensor->vblank->val);
+					    sensor->vblank->cur.val);
+	ret = ar0521_apply_vblank_locked(sensor, sensor->vblank->cur.val);
 	if (ret)
 		goto out;
 	ret = ar0521_apply_exposure_locked(sensor, mode,
-					   sensor->exposure->val);
+					   sensor->exposure->cur.val);
 
 out:
 	{
@@ -2589,7 +2593,7 @@ static int ar0521_set_hdr_ratio_locked(struct ar0521 *sensor, u32 ratio)
 		return ret;
 	sensor->hdr_ratio = ratio;
 	ret = ar0521_apply_exposure_locked(sensor, sensor->active_mode,
-					   sensor->exposure->val);
+					   sensor->exposure->cur.val);
 	if (!ret)
 		ret = ar0521_group_hold(sensor, false);
 	if (!ret)
@@ -2598,7 +2602,7 @@ static int ar0521_set_hdr_ratio_locked(struct ar0521 *sensor, u32 ratio)
 	/* Restore the entire timing tuple before releasing a partial update. */
 	sensor->hdr_ratio = old_ratio;
 	rollback = ar0521_apply_exposure_locked(sensor, sensor->active_mode,
-						sensor->exposure->val);
+						sensor->exposure->cur.val);
 	release = ar0521_group_hold(sensor, false);
 	if (rollback || release) {
 		sensor->grr_faulted = true;
@@ -2799,7 +2803,7 @@ static int ar0521_ctrls_init(struct ar0521 *sensor)
 
 	sensor->sd.ctrl_handler = handler;
 	ar0521_update_exposure_range_locked(sensor, sensor->pending_mode,
-					    sensor->vblank->val);
+					    sensor->vblank->cur.val);
 	ar0521_update_ctrl_visibility_locked(sensor, sensor->pending_mode);
 	return 0;
 }
@@ -3136,7 +3140,7 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 			   new_mode == AR0521_TRIGGER_ONE_SHOT);
 		ar0521_update_ctrl_visibility_locked(sensor, new_mode);
 		ar0521_update_exposure_range_locked(sensor, new_mode,
-						    sensor->vblank->val);
+						    sensor->vblank->cur.val);
 		return 0;
 	}
 
@@ -3144,7 +3148,7 @@ static int ar0521_mode_switch(struct ar0521 *sensor, enum ar0521_op_mode new_mod
 		sensor->pending_mode = new_mode;
 		ar0521_update_ctrl_visibility_locked(sensor, new_mode);
 		ar0521_update_exposure_range_locked(sensor, new_mode,
-						    sensor->vblank->val);
+						    sensor->vblank->cur.val);
 		return 0;
 	}
 
@@ -3401,7 +3405,7 @@ static int ar0521_set_ctrl(struct v4l2_ctrl *ctrl)
 		if (ret)
 			break;
 		ret = ar0521_apply_exposure_for_vblank_locked(
-			sensor, mode, ctrl->val, sensor->exposure->val);
+			sensor, mode, ctrl->val, sensor->exposure->cur.val);
 		break;
 	case V4L2_CID_HFLIP:
 	case V4L2_CID_VFLIP:
@@ -3930,7 +3934,7 @@ static int ar0521_set_format(struct v4l2_subdev *sd,
 		ar0521_update_vblank_range_locked(sensor);
 		ar0521_update_exposure_range_locked(sensor,
 						    ar0521_ctrl_mode_locked(sensor),
-						    sensor->vblank->val);
+						    sensor->vblank->cur.val);
 	}
 
 	fmt->format = *format;
@@ -4003,7 +4007,7 @@ static int ar0521_set_selection(struct v4l2_subdev *sd,
 		ar0521_update_vblank_range_locked(sensor);
 		ar0521_update_exposure_range_locked(sensor,
 						    ar0521_ctrl_mode_locked(sensor),
-						    sensor->vblank->val);
+						    sensor->vblank->cur.val);
 	}
 
 	mutex_unlock(&sensor->mutex);
