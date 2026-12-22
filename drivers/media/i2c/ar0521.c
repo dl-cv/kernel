@@ -945,6 +945,16 @@ static void ar0521_update_vblank_range_locked(struct ar0521 *sensor)
 				 max_vblank, 2, def_vblank);
 }
 
+/*
+ * GRR gate release truncates interleaved frames even with valid T1/T2.
+ * Keep the requested shutter for readback and the next linear stream.
+ * HDR one-shot uses ERS from standby through frame completion.
+ */
+static bool ar0521_use_grr(const struct ar0521 *sensor)
+{
+	return sensor->grr_rearm && !sensor->hdr_mode;
+}
+
 static void ar0521_update_exposure_range_locked(struct ar0521 *sensor,
 						enum ar0521_op_mode mode,
 						u32 vblank)
@@ -956,7 +966,7 @@ static void ar0521_update_exposure_range_locked(struct ar0521 *sensor,
 	if (!sensor->exposure)
 		return;
 
-	if (mode == AR0521_TRIGGER_ONE_SHOT && sensor->grr_rearm) {
+	if (mode == AR0521_TRIGGER_ONE_SHOT && ar0521_use_grr(sensor)) {
 		min_us = ar0521_grr_min_exposure_us();
 		max_us = AR0521_TRIGGER_EXPOSURE_US_MAX;
 	} else if (mode == AR0521_TRIGGER_ONE_SHOT) {
@@ -1200,10 +1210,10 @@ static int ar0521_apply_exposure_for_vblank_locked(struct ar0521 *sensor,
 	u32 frame_lines = sensor->format.height + vblank;
 	u32 lines, min_fll, max_lines;
 	bool grr_trigger = mode == AR0521_TRIGGER_ONE_SHOT &&
-			   sensor->grr_rearm;
+			   ar0521_use_grr(sensor);
 	int ret;
 
-	if (sensor->hdr_mode && mode == AR0521_FREE_RUN)
+	if (sensor->hdr_mode)
 		return ar0521_apply_hdr_exposure_locked(sensor, frame_lines,
 							exposure_us);
 
@@ -1253,10 +1263,11 @@ static int ar0521_stream_bit(struct ar0521 *sensor, bool on)
 				  on ? AR0521_REG_RESET_STREAM : 0);
 }
 
-static int ar0521_wait_standby_locked(struct ar0521 *sensor)
+static int ar0521_read_timing_locked(struct ar0521 *sensor,
+				     u64 *frame_us, u64 *exposure_us)
 {
-	u16 frame_lines, line_length, integration_lines, status;
-	u64 frame_us, exposure_us, deadline;
+	u16 frame_lines, line_length, integration_lines;
+	u64 scale = sensor->hdr_mode ? 2000000ULL : 1000000ULL;
 	int ret;
 
 	/* Use programmed timing: ERS exposure can extend FLL beyond VBLANK. */
@@ -1270,13 +1281,23 @@ static int ar0521_wait_standby_locked(struct ar0521 *sensor)
 			      &integration_lines);
 	if (ret)
 		return ret;
-	frame_us = DIV_ROUND_UP_ULL((u64)line_length * frame_lines *
-				    (sensor->hdr_mode ? 2000000ULL : 1000000ULL),
-				    AR0521_PIXEL_RATE);
-	exposure_us = DIV_ROUND_UP_ULL((u64)line_length * integration_lines *
-				       (sensor->hdr_mode ? 2000000ULL : 1000000ULL),
-				       AR0521_PIXEL_RATE);
-	exposure_us = max_t(u64, exposure_us, sensor->exposure->val);
+	*frame_us = DIV_ROUND_UP_ULL((u64)line_length * frame_lines * scale,
+				     AR0521_PIXEL_RATE);
+	*exposure_us = DIV_ROUND_UP_ULL((u64)line_length * integration_lines * scale,
+					AR0521_PIXEL_RATE);
+	*exposure_us = max_t(u64, *exposure_us, sensor->exposure->val);
+	return 0;
+}
+
+static int ar0521_wait_standby_locked(struct ar0521 *sensor)
+{
+	u64 frame_us, exposure_us, deadline;
+	u16 status;
+	int ret;
+
+	ret = ar0521_read_timing_locked(sensor, &frame_us, &exposure_us);
+	if (ret)
+		return ret;
 	/* Allow a frame plus the longer integration/frame period, and 10ms I2C margin. */
 	deadline = ktime_get_ns() +
 		(frame_us + max(frame_us, exposure_us) + 10000ULL) * 1000ULL;
@@ -1466,7 +1487,7 @@ static int ar0521_config_ers_locked(struct ar0521 *sensor)
 static int ar0521_apply_mode_regs_locked(struct ar0521 *sensor,
 					 enum ar0521_op_mode mode)
 {
-	if (mode == AR0521_TRIGGER_ONE_SHOT && sensor->grr_rearm)
+	if (mode == AR0521_TRIGGER_ONE_SHOT && ar0521_use_grr(sensor))
 		return ar0521_enter_slave_locked(sensor);
 	if (mode == AR0521_TRIGGER_ONE_SHOT)
 		return ar0521_config_ers_locked(sensor);
@@ -1579,7 +1600,7 @@ static int ar0521_prepare_mode_stream_locked(struct ar0521 *sensor,
 	ret = ar0521_exit_lp11_locked(sensor);
 	if (ret)
 		return ret;
-	if (sensor->grr_rearm) {
+	if (ar0521_use_grr(sensor)) {
 		ret = ar0521_stream_bit(sensor, true);
 		if (ret)
 			return ret;
@@ -1626,7 +1647,7 @@ static int ar0521_quick_stream(struct ar0521 *sensor, bool on)
 		if (ret)
 			return ret;
 		if (sensor->active_mode == AR0521_TRIGGER_ONE_SHOT) {
-			if (!sensor->grr_rearm)
+			if (!ar0521_use_grr(sensor))
 				return 0;
 			ret = ar0521_update_bits(sensor, AR0521_REG_RESET,
 						 AR0521_REG_RESET_GPI,
@@ -1817,7 +1838,8 @@ static int ar0521_grr_trigger_locked(struct ar0521 *sensor)
 	int ret, close_ret, phase;
 
 	lockdep_assert_held(&sensor->mutex);
-	if (!sensor->streaming || sensor->active_mode != AR0521_TRIGGER_ONE_SHOT)
+	if (!sensor->streaming || sensor->active_mode != AR0521_TRIGGER_ONE_SHOT ||
+	    !ar0521_use_grr(sensor))
 		return -EINVAL;
 	if (sensor->grr_faulted)
 		return -EIO;
@@ -1990,7 +2012,7 @@ out:
 
 static int ar0521_ers_trigger_locked(struct ar0521 *sensor)
 {
-	u16 frame_lines, line_length, integration_lines, status, reset;
+	u16 status, reset;
 	u64 frame_us, exposure_us;
 	unsigned long fs_timeout, fe_timeout, flags;
 	bool light_on = false;
@@ -1999,7 +2021,7 @@ static int ar0521_ers_trigger_locked(struct ar0521 *sensor)
 
 	lockdep_assert_held(&sensor->mutex);
 	if (!sensor->streaming || sensor->active_mode != AR0521_TRIGGER_ONE_SHOT ||
-	    sensor->grr_rearm)
+	    ar0521_use_grr(sensor))
 		return -EINVAL;
 	if (sensor->grr_faulted)
 		return -EIO;
@@ -2017,23 +2039,9 @@ static int ar0521_ers_trigger_locked(struct ar0521 *sensor)
 	if (reset & AR0521_REG_RESET_STREAM)
 		return -EBUSY;
 
-	ret = ar0521_read_reg(sensor, AR0521_REG_FRAME_LENGTH_LINES,
-			      &frame_lines);
+	ret = ar0521_read_timing_locked(sensor, &frame_us, &exposure_us);
 	if (ret)
 		return ret;
-	ret = ar0521_read_reg(sensor, AR0521_REG_LINE_LENGTH_PCK,
-			      &line_length);
-	if (ret)
-		return ret;
-	ret = ar0521_read_reg(sensor, AR0521_REG_COARSE_INTEGRATION_TIME,
-			      &integration_lines);
-	if (ret)
-		return ret;
-	frame_us = DIV_ROUND_UP_ULL((u64)line_length * frame_lines * 1000000ULL,
-				    AR0521_PIXEL_RATE);
-	exposure_us = DIV_ROUND_UP_ULL((u64)line_length * integration_lines *
-				       1000000ULL, AR0521_PIXEL_RATE);
-	exposure_us = max_t(u64, exposure_us, sensor->exposure->val);
 	fs_timeout = usecs_to_jiffies(frame_us + 100000ULL);
 	fe_timeout = usecs_to_jiffies(frame_us + max_t(u64, frame_us,
 						       exposure_us) + 100000ULL);
@@ -2315,7 +2323,7 @@ static ssize_t trigger_store(struct device *dev, struct device_attribute *attr,
 
 	if (kstrtouint(buf, 0, &val)) {
 		mutex_lock(&sensor->mutex);
-		if (sensor->grr_rearm)
+		if (ar0521_use_grr(sensor))
 			sensor->grr_last_ret = -EINVAL;
 		else
 			sensor->ers_last_ret = -EINVAL;
@@ -2326,7 +2334,7 @@ static ssize_t trigger_store(struct device *dev, struct device_attribute *attr,
 		return count;
 	if (val != 1) {
 		mutex_lock(&sensor->mutex);
-		if (sensor->grr_rearm)
+		if (ar0521_use_grr(sensor))
 			sensor->grr_last_ret = -EINVAL;
 		else
 			sensor->ers_last_ret = -EINVAL;
@@ -2337,7 +2345,7 @@ static ssize_t trigger_store(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&sensor->mutex);
 	if (sensor->grr_faulted) {
 		ret = -EIO;
-	} else if (sensor->grr_rearm) {
+	} else if (ar0521_use_grr(sensor)) {
 		ret = ar0521_grr_trigger_locked(sensor);
 		sensor->grr_last_ret = ret;
 	} else {
@@ -2564,13 +2572,49 @@ static ssize_t hdr_ratio_show(struct device *dev,
 	return len;
 }
 
+static int ar0521_set_hdr_ratio_locked(struct ar0521 *sensor, u32 ratio)
+{
+	u32 old_ratio = sensor->hdr_ratio;
+	int ret, rollback, release;
+
+	if (!sensor->streaming || !sensor->hdr_mode) {
+		sensor->hdr_ratio = ratio;
+		return 0;
+	}
+
+	if (!pm_runtime_active(sensor->dev))
+		return -EIO;
+	ret = ar0521_group_hold(sensor, true);
+	if (ret)
+		return ret;
+	sensor->hdr_ratio = ratio;
+	ret = ar0521_apply_exposure_locked(sensor, sensor->active_mode,
+					   sensor->exposure->val);
+	if (!ret)
+		ret = ar0521_group_hold(sensor, false);
+	if (!ret)
+		return 0;
+
+	/* Restore the entire timing tuple before releasing a partial update. */
+	sensor->hdr_ratio = old_ratio;
+	rollback = ar0521_apply_exposure_locked(sensor, sensor->active_mode,
+						sensor->exposure->val);
+	release = ar0521_group_hold(sensor, false);
+	if (rollback || release) {
+		sensor->grr_faulted = true;
+		dev_err(sensor->dev, "HDR ratio rollback failed (%d, %d)\n",
+			rollback, release);
+	}
+	return ret;
+}
+
 static ssize_t hdr_ratio_store(struct device *dev,
 			       struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
 	struct ar0521 *sensor = ar0521_from_dev(dev);
 	unsigned int val;
-	int ret = 0;
+	int ret;
 
 	if (!sensor)
 		return -ENODEV;
@@ -2578,23 +2622,7 @@ static ssize_t hdr_ratio_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&sensor->mutex);
-	sensor->hdr_ratio = val;
-	if (sensor->streaming && sensor->hdr_mode &&
-	    sensor->active_mode == AR0521_FREE_RUN &&
-	    pm_runtime_active(sensor->dev)) {
-		u32 vblank = sensor->vblank ? sensor->vblank->val :
-					      AR0521_HEIGHT_BLANKING_MIN;
-		u32 frame_lines = sensor->format.height + vblank;
-		int hold_ret;
-
-		ret = ar0521_group_hold(sensor, true);
-		if (!ret)
-			ret = ar0521_apply_hdr_exposure_locked(
-				sensor, frame_lines, sensor->exposure->val);
-		hold_ret = ar0521_group_hold(sensor, false);
-		if (!ret)
-			ret = hold_ret;
-	}
+	ret = ar0521_set_hdr_ratio_locked(sensor, val);
 	mutex_unlock(&sensor->mutex);
 
 	return ret ? ret : count;
@@ -3233,7 +3261,7 @@ static int ar0521_set_trigger_shutter_mode_locked(
 		return 0;
 	if (!allow_live_restart && sensor->streaming)
 		return -EBUSY;
-	if (!sensor->streaming ||
+	if (sensor->hdr_mode || !sensor->streaming ||
 	    sensor->active_mode != AR0521_TRIGGER_ONE_SHOT) {
 		sensor->grr_rearm = mode == AR0521_TRIGGER_GRR;
 		return 0;
@@ -3411,7 +3439,7 @@ static int ar0521_set_ctrl(struct v4l2_ctrl *ctrl)
 	}
 	if (ctrl->id == V4L2_CID_EXPOSURE &&
 	    mode == AR0521_TRIGGER_ONE_SHOT &&
-	    sensor->grr_rearm && sensor->slave_backup_valid) {
+	    ar0521_use_grr(sensor) && sensor->slave_backup_valid) {
 		int grr_ret = ar0521_apply_grr_timing_locked(sensor, ctrl->val);
 
 		if (!ret)
