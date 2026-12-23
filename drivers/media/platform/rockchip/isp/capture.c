@@ -989,7 +989,9 @@ void rkisp_stream_buf_done_early_drain(struct rkisp_device *dev,
 		unsigned long flags;
 
 		spin_lock_irqsave(&cap_dev->early_done_lock, flags);
-		if (atomic_read(&cap_dev->early_done_pending)) {
+		sof_ns = READ_ONCE(dev->isp_sdev.frm_timestamp);
+		if ((sof_ns && cap_dev->early_done_irq_done_sof_ns == sof_ns) ||
+		    atomic_read(&cap_dev->early_done_pending)) {
 			spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 			return;
 		}
@@ -1052,6 +1054,7 @@ void rkisp_stream_cancel_early_done_for_sof(struct rkisp_device *dev, u64 sof_ns
 
 	/* Cancel inside early_done_lock so it can never hit a newly armed SOF. */
 	spin_lock_irqsave(&cap_dev->early_done_lock, flags);
+	cap_dev->early_done_irq_done_sof_ns = sof_ns;
 	if (cap_dev->early_done_armed_sof_ns != sof_ns) {
 		spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 		return;
@@ -1069,6 +1072,7 @@ void rkisp_stream_cancel_early_done(struct rkisp_device *dev)
 
 	spin_lock_irqsave(&cap_dev->early_done_lock, flags);
 	cap_dev->early_done_gen++;
+	cap_dev->early_done_irq_done_sof_ns = 0;
 	rkisp_early_done_clear_state(dev);
 	if (in_interrupt())
 		hrtimer_try_to_cancel(&cap_dev->early_done_timer);

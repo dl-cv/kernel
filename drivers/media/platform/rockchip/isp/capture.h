@@ -354,6 +354,7 @@ struct rkisp_capture_device {
 	/* SOF ns of the frame for which early-done is armed (0 = none). */
 	u64 early_done_armed_sof_ns;
 	u64 early_done_target_sof_ns;
+	u64 early_done_irq_done_sof_ns;
 	u32 early_done_poll_us;
 	u32 early_done_terminal_line;
 	u32 early_done_deadline_ns_lo;

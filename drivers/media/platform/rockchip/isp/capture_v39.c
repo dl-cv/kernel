@@ -1054,7 +1054,6 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	unsigned long lock_flags = 0;
 	struct rkisp_buffer *buf = NULL;
 	u64 sof_ns = dev->isp_sdev.frm_timestamp;
-	bool published = false;
 	u32 i, seq;
 
 	if (stream->id == RKISP_STREAM_VIR)
@@ -1297,11 +1296,10 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		} else {
 			rkisp_stream_buf_done(stream, buf);
 		}
-		published = true;
 	}
 
 end:
-	if (published && state == FRAME_IRQ && stream->id == RKISP_STREAM_MP &&
+	if (buf && state == FRAME_IRQ && stream->id == RKISP_STREAM_MP &&
 	    !stream->frame_early && sof_ns &&
 	    !READ_ONCE(dev->cap_dev.stream[RKISP_STREAM_SP].streaming) &&
 	    !READ_ONCE(dev->cap_dev.stream[RKISP_STREAM_LDC].streaming))
