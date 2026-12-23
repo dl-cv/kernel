@@ -54,6 +54,11 @@ int rkcif_csi2_unregister_frame_err_notifier(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(rkcif_csi2_unregister_frame_err_notifier);
 
+void rkcif_csi2_notify_frame_err(u32 err_mask, u32 csi_idx)
+{
+	atomic_notifier_call_chain(&g_csi_frame_err_chain, err_mask, &csi_idx);
+}
+
 static inline struct csi2_dev *sd_to_dev(struct v4l2_subdev *sdev)
 {
 	return container_of(sdev, struct csi2_dev, sd);

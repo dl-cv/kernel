@@ -347,10 +347,13 @@ struct rkisp_capture_device {
 	 * drop_left discards dirty MP buffers after free-run/ROI→FT.
 	 */
 	u32 early_done_delay_us;
+	spinlock_t early_done_lock;
 	struct hrtimer early_done_timer;
 	atomic_t early_done_pending;
+	u32 early_done_gen;
 	/* SOF ns of the frame for which early-done is armed (0 = none). */
 	u64 early_done_armed_sof_ns;
+	u64 early_done_target_sof_ns;
 	u32 early_done_poll_us;
 	u32 early_done_terminal_line;
 	u32 early_done_deadline_ns_lo;
@@ -410,6 +413,7 @@ void rkisp_stream_buf_done_early_drain(struct rkisp_device *dev,
 void rkisp_stream_buf_done_early_delayed(struct rkisp_device *dev,
 					 u32 delay_us);
 void rkisp_stream_cancel_early_done(struct rkisp_device *dev);
+void rkisp_stream_cancel_early_done_for_sof(struct rkisp_device *dev, u64 sof_ns);
 void rkisp_early_done_clear_state(struct rkisp_device *dev);
 void rkisp_stream_buf_done(struct rkisp_stream *stream,
 			   struct rkisp_buffer *buf);

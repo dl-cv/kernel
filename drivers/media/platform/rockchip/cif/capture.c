@@ -26,6 +26,7 @@
 #include <linux/mm.h>
 #include <clocksource/arm_arch_timer.h>
 #include <linux/kfifo.h>
+#include <linux/rkcif-csi2-err.h>
 
 #include "dev.h"
 #include "mipi-csi2.h"
@@ -6461,7 +6462,8 @@ void rkcif_do_stop_stream(struct rkcif_stream *stream,
 			rkcif_do_soft_reset(dev);
 			atomic_set(&dev->streamoff_cnt, 0);
 			if (capture_info->mode == RKMODULE_MULTI_DEV_COMBINE_ONE) {
-				for (i = 0; i < capture_info->multi_dev.dev_num - 1; i++)
+				for (i = 0; i + 1 < capture_info->multi_dev.dev_num &&
+				     i < ARRAY_SIZE(dev->other_intstat); i++)
 					dev->other_intstat[i] = 0;
 			}
 		}
@@ -14101,15 +14103,31 @@ static void rkcif_check_mipi_interlaced_frame_id(struct rkcif_stream *stream)
 	stream->last_fs_interlaced_phase = fs_interlaced_phase;
 }
 
+static bool rkcif_has_online_sditf(struct rkcif_device *cif_dev)
+{
+	int s;
+
+	for (s = 0; s < RKCIF_MAX_SDITF; s++) {
+		if (cif_dev->sditf[s] &&
+		    atomic_read(&cif_dev->sditf[s]->stream_cnt) > 0 &&
+		    cif_dev->sditf[s]->mode.rdbk_mode < RKISP_VICAP_RDBK_AIQ)
+			return true;
+	}
+	return false;
+}
+
 static void rkcif_save_other_intstat_with_combine_mode(struct rkcif_device *cif_dev)
 {
 	struct rkmodule_capture_info *capture_info = &cif_dev->channels[0].capture_info;
-	int i = 0;
+	u32 dev_num = capture_info->multi_dev.dev_num;
+	u32 i;
 	int tmp_csi_host = 0;
 
-	if (capture_info->mode == RKMODULE_MULTI_DEV_COMBINE_ONE) {
+	if (capture_info->mode == RKMODULE_MULTI_DEV_COMBINE_ONE &&
+	    dev_num >= 2 && dev_num <= ARRAY_SIZE(capture_info->multi_dev.dev_idx) &&
+	    dev_num - 1 <= ARRAY_SIZE(cif_dev->other_intstat)) {
 		tmp_csi_host = cif_dev->csi_host_idx;
-		for (i = 0; i < capture_info->multi_dev.dev_num - 1; i++) {
+		for (i = 0; i + 1 < dev_num; i++) {
 			cif_dev->csi_host_idx = capture_info->multi_dev.dev_idx[i];
 			cif_dev->other_intstat[i] = rkcif_read_register(cif_dev, CIF_REG_MIPI_LVDS_INTSTAT);
 			if (cif_dev->other_intstat[i])
@@ -14170,6 +14188,28 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 		cif_dev->err_state_work.intstat = intstat;
 
 		rkcif_save_other_intstat_with_combine_mode(cif_dev);
+		/* Scan combine-mode sub-hosts independently of master intstat. */
+		if (channel->capture_info.mode == RKMODULE_MULTI_DEV_COMBINE_ONE &&
+		    channel->capture_info.multi_dev.dev_num >= 2 &&
+		    channel->capture_info.multi_dev.dev_num <=
+			ARRAY_SIZE(channel->capture_info.multi_dev.dev_idx) &&
+		    channel->capture_info.multi_dev.dev_num - 1 <=
+			ARRAY_SIZE(cif_dev->other_intstat)) {
+			u32 dev_num = channel->capture_info.multi_dev.dev_num;
+			u32 j;
+			bool online = rkcif_has_online_sditf(cif_dev);
+
+			for (j = 0; j + 1 < dev_num; j++) {
+				if (cif_dev->other_intstat[j] & CSI_SIZE_ERR) {
+					cif_dev->irq_stats.csi_size_err_cnt++;
+					cif_dev->err_state |= RKCIF_ERR_SIZE;
+					if (online)
+						rkcif_csi2_notify_frame_err(
+							RKCIF_CSI2_FRAME_SIZE_ERR_FLAG,
+							channel->capture_info.multi_dev.dev_idx[j]);
+				}
+			}
+		}
 		/* clear all interrupts that has been triggered */
 		if (intstat) {
 			rkcif_write_register(cif_dev, CIF_REG_MIPI_LVDS_INTSTAT, intstat);
@@ -14192,8 +14232,12 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 			}
 			cif_dev->irq_stats.csi_size_err_cnt++;
 			cif_dev->err_state |= RKCIF_ERR_SIZE;
-			if (cif_dev->sditf[0] && cif_dev->sditf[0]->mode.rdbk_mode < RKISP_VICAP_RDBK_AIQ)
+			if (rkcif_has_online_sditf(cif_dev)) {
+				rkcif_csi2_notify_frame_err(
+					RKCIF_CSI2_FRAME_SIZE_ERR_FLAG,
+					cif_dev->csi_host_idx);
 				return;
+			}
 			if (cif_dev->channels[0].capture_info.mode == RKMODULE_MULTI_DEV_COMBINE_ONE) {
 				tmp_csi_host_idx = cif_dev->csi_host_idx;
 				for (i = 0; i < channel->capture_info.multi_dev.dev_num; i++) {

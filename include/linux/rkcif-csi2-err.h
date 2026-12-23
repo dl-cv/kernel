@@ -7,6 +7,7 @@
 #include <linux/types.h>
 
 #define RKCIF_CSI2_FRAME_ERR2_FLAG	BIT(31)
+#define RKCIF_CSI2_FRAME_SIZE_ERR_FLAG	BIT(23)
 
 #define RKCIF_CSI2_ERR1_FATAL_MASK	(0x0000000fU | 0x000000f0U | \
 					 0x00000f00U | 0x0000f000U | \
@@ -18,6 +19,7 @@
 #if IS_REACHABLE(CONFIG_VIDEO_ROCKCHIP_CIF)
 int rkcif_csi2_register_frame_err_notifier(struct notifier_block *nb);
 int rkcif_csi2_unregister_frame_err_notifier(struct notifier_block *nb);
+void rkcif_csi2_notify_frame_err(u32 err_mask, u32 csi_idx);
 #else
 static inline int rkcif_csi2_register_frame_err_notifier(struct notifier_block *nb)
 {
@@ -27,6 +29,10 @@ static inline int rkcif_csi2_register_frame_err_notifier(struct notifier_block *
 static inline int rkcif_csi2_unregister_frame_err_notifier(struct notifier_block *nb)
 {
 	return 0;
+}
+
+static inline void rkcif_csi2_notify_frame_err(u32 err_mask, u32 csi_idx)
+{
 }
 #endif
 
