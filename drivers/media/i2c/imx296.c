@@ -267,6 +267,23 @@ static const struct imx296_clk_params imx296_clk_params[] = {
 	{ 74250000, { 0x80, 0x0f, 0x80, 0x0c }, 232 },
 };
 
+/*
+ * Calibrated for IMX296 1-lane 1188 Mbps (1 UI = 842 ps) on RK3576 Samsung
+ * DCPHY: sweep of DESKEW_CON2 (0x2b020c48, ~30 ps/step) shows 0..20 and
+ * 25..31 error-free with a 21..24 transition band. Setting lane 0 to 9 centers
+ * sampling in the open eye instead of leaving the RK3588 EVB default of 0.
+ */
+static const struct rkmodule_csi_dphy_param imx296_dcphy_param = {
+	.vendor = PHY_VENDOR_SAMSUNG,
+	.lp_vol_ref = 3,
+	.lp_hys_sw = { 3, 0, 0, 0 },
+	.lp_escclk_pol_sel = { 1, 0, 0, 0 },
+	.skew_data_cal_clk = { 9, 3, 3, 3 },
+	.clk_hs_term_sel = 2,
+	.data_hs_term_sel = { 2, 2, 2, 2 },
+	.reserved = { 0 },
+};
+
 static const char * const imx296_supply_names[] = {
 	"dvdd",
 	"ovdd",
@@ -2300,6 +2317,10 @@ static long imx296_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		imx296_get_module_inf(sensor, (struct rkmodule_inf *)arg);
 		break;
 
+	case RKMODULE_GET_CSI_DPHY_PARAM:
+		*(struct rkmodule_csi_dphy_param *)arg = imx296_dcphy_param;
+		break;
+
 	case RKMODULE_SET_QUICK_STREAM:
 		stream = *((u32 *)arg);
 		mutex_lock(&sensor->mutex);
@@ -2367,6 +2388,20 @@ static long imx296_compat_ioctl32(struct v4l2_subdev *sd,
 			return -EFAULT;
 		ret = imx296_ioctl(sd, cmd, &sync_mode);
 		break;
+
+	case RKMODULE_GET_CSI_DPHY_PARAM: {
+		struct rkmodule_csi_dphy_param *dphy_param;
+
+		dphy_param = kzalloc(sizeof(*dphy_param), GFP_KERNEL);
+		if (!dphy_param)
+			return -ENOMEM;
+
+		ret = imx296_ioctl(sd, cmd, dphy_param);
+		if (!ret && copy_to_user(up, dphy_param, sizeof(*dphy_param)))
+			ret = -EFAULT;
+		kfree(dphy_param);
+		break;
+	}
 
 	default:
 		ret = -ENOIOCTLCMD;
