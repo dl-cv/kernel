@@ -19,10 +19,11 @@ struct fwnode_handle;
 struct rk_camera_frame_event {
 	struct fwnode_handle *terminal;
 	u32 mask;
+	bool drop; /* Discard this input frame on the ISP main path. */
 };
 
 int rk_camera_frame_register(struct notifier_block *nb);
 int rk_camera_frame_unregister(struct notifier_block *nb);
-void rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask);
+bool rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask);
 
 #endif

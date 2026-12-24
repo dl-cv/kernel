@@ -1053,7 +1053,8 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	struct capture_fmt *isp_fmt = &stream->out_isp_fmt;
 	unsigned long lock_flags = 0;
 	struct rkisp_buffer *buf = NULL;
-	u64 sof_ns = dev->isp_sdev.frm_timestamp;
+	u64 sof_ns = READ_ONCE(dev->isp_sdev.frm_timestamp);
+	bool sensor_drop;
 	u32 i, seq;
 
 	if (stream->id == RKISP_STREAM_VIR)
@@ -1109,6 +1110,15 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
 	}
 
+	/*
+	 * Match this input's SOF on both WORK and IRQ. Never carry a drop
+	 * forward if MI had no buffer or missed a completion.
+	 */
+	sensor_drop = stream->id == RKISP_STREAM_MP && state != FRAME_INIT &&
+		      sof_ns && sof_ns == READ_ONCE(dev->sensor_drop_sof_ns);
+	if (!buf && sensor_drop && sof_ns == READ_ONCE(dev->isp_sdev.frm_timestamp))
+		rkisp_rx_guard_drain_late_irq(dev, stream, state);
+
 	if (buf) {
 		struct vb2_buffer *vb2_buf = &buf->vb.vb2_buf;
 		struct rkisp_stream *vir = &dev->cap_dev.stream[RKISP_STREAM_VIR];
@@ -1143,8 +1153,9 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 			 * steal gate during warm (#1007 intent, restored for IRQ).
 			 */
 			bool gate_drop = ft_diag && gate && !drop && !warm;
+			bool quarantine = drop || warm_drop || gate_drop;
 
-			if (drop || warm_drop || gate_drop) {
+			if (quarantine) {
 				if (drop)
 					WRITE_ONCE(dev->cap_dev.early_done_drop_left,
 						   drop - 1);
@@ -1174,9 +1185,14 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 						  stream->frame_early, sof_ns,
 						  ktime_get_ns());
 				}
-				/* Clear transient rx_err on quarantine frames already discarded. */
-				atomic_set(&dev->rx_err_flags, 0);
-				atomic_set(&dev->rx_err_drop_extra, 0);
+			}
+			/* Recycle before rx_guard can count a known interference frame. */
+			if (quarantine || sensor_drop) {
+				if (quarantine ||
+				    sof_ns == READ_ONCE(dev->isp_sdev.frm_timestamp)) {
+					atomic_set(&dev->rx_err_flags, 0);
+					atomic_set(&dev->rx_err_drop_extra, 0);
+				}
 				spin_lock_irqsave(&stream->vbq_lock, lock_flags);
 				list_add_tail(&buf->queue, &stream->buf_queue);
 				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);

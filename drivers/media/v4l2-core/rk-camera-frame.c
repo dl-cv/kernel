@@ -17,7 +17,7 @@ int rk_camera_frame_unregister(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(rk_camera_frame_unregister);
 
-void rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask)
+bool rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask)
 {
 	struct rk_camera_frame_event event = {
 		.terminal = terminal,
@@ -26,5 +26,6 @@ void rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask)
 
 	if (terminal)
 		atomic_notifier_call_chain(&rk_camera_frame_chain, 0, &event);
+	return event.drop;
 }
 EXPORT_SYMBOL_GPL(rk_camera_frame_notify);

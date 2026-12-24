@@ -714,6 +714,7 @@ static int sditf_interrupt_service_routine(struct v4l2_subdev *sd, u32 status,
 {
 	struct sditf_priv *priv = to_sditf_priv(sd);
 	struct fwnode_handle *terminal;
+	bool drop = false;
 
 	if (!handled)
 		return -EINVAL;
@@ -730,12 +731,12 @@ static int sditf_interrupt_service_routine(struct v4l2_subdev *sd, u32 status,
 	rcu_read_lock();
 	terminal = rcu_dereference(priv->cif_dev->terminal_sensor_fwnode);
 	if (terminal) {
-		rk_camera_frame_notify(terminal, status);
+		drop = rk_camera_frame_notify(terminal, status);
 		*handled = true;
 	}
 	rcu_read_unlock();
 
-	return 0;
+	return drop;
 }
 
 #ifdef CONFIG_COMPAT

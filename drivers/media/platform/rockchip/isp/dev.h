@@ -345,6 +345,7 @@ struct rkisp_device {
 	atomic_t rx_isp_err_cnt;
 	u32 rx_last_err_mask;
 	u64 rx_stream_start_ns;
+	u64 sensor_drop_sof_ns;
 };
 
 extern bool rkisp_rx_corrupt_drop;
