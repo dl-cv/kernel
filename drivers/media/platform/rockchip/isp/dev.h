@@ -357,6 +357,7 @@ void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_e
 int rkisp_rx_guard_register(struct rkisp_device *dev);
 void rkisp_rx_guard_unregister(struct rkisp_device *dev);
 bool rkisp_rx_single_shot_active(struct rkisp_device *dev);
+bool rkisp_rx_consume_sensor_discard(struct rkisp_device *dev);
 
 void rkisp_bind_cif_input_sd(struct rkisp_device *dev,
 			     struct v4l2_subdev *sd);

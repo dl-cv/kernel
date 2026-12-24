@@ -157,6 +157,7 @@ EXPORT_SYMBOL_GPL(rkisp_rx_err_grace_ms);
 
 #if IS_REACHABLE(CONFIG_VIDEO_IMX296)
 extern bool imx296_is_fast_trigger_active(void);
+extern bool imx296_consume_discard_frame(void);
 extern u32 imx296_get_default_bls_12bit(void);
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
@@ -173,6 +174,16 @@ bool rkisp_rx_single_shot_active(struct rkisp_device *dev)
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
 	if (ar0521_is_fast_trigger_active())
+		return true;
+#endif
+	return false;
+}
+
+bool rkisp_rx_consume_sensor_discard(struct rkisp_device *dev)
+{
+	(void)dev;
+#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
+	if (imx296_is_fast_trigger_active() && imx296_consume_discard_frame())
 		return true;
 #endif
 	return false;

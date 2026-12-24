@@ -1174,7 +1174,8 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 						  stream->frame_early, sof_ns,
 						  ktime_get_ns());
 				}
-				/* Clear transient rx_err on quarantine frames already discarded. */
+				/* Clear transient rx_err and discard count on quarantined frames. */
+				(void)rkisp_rx_consume_sensor_discard(dev);
 				atomic_set(&dev->rx_err_flags, 0);
 				atomic_set(&dev->rx_err_drop_extra, 0);
 				spin_lock_irqsave(&stream->vbq_lock, lock_flags);
@@ -1182,6 +1183,15 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
 				goto end;
 			}
+		}
+		if (stream->id == RKISP_STREAM_MP &&
+		    rkisp_rx_consume_sensor_discard(dev)) {
+			atomic_set(&dev->rx_err_flags, 0);
+			atomic_set(&dev->rx_err_drop_extra, 0);
+			spin_lock_irqsave(&stream->vbq_lock, lock_flags);
+			list_add_tail(&buf->queue, &stream->buf_queue);
+			spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
+			goto end;
 		}
 		if (stream->id == RKISP_STREAM_MP) {
 			u32 rx_err = atomic_xchg(&dev->rx_err_flags, 0);
@@ -1200,6 +1210,8 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 
 			if (rkisp_rx_corrupt_drop && (rx_err || drop_extra)) {
 				int total_drops = atomic_inc_return(&dev->rx_corrupt_drop_cnt);
+
+				(void)rkisp_rx_consume_sensor_discard(dev);
 
 				dev_warn_ratelimited(dev->dev,
 					"rx_guard: drop %s frame err=0x%08x total_drops=%d\n",
