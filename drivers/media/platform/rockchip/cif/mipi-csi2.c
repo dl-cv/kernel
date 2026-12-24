@@ -1000,6 +1000,11 @@ static irqreturn_t rk_csirx_irq2_handler(int irq, void *ctx)
 			snprintf(cur_str, CSI_ERRSTR_LEN, "(err id,vc:%s) ", vc_info);
 			csi2_err_strncat(err_str, cur_str);
 		}
+		if (val & CSIHOST_ERR2_PHYERR_CTRL) {
+			csi2_find_err_vc((val >> 16) & 0xf, vc_info);
+			snprintf(cur_str, CSI_ERRSTR_LEN, "(err_ctrl,lane:%s) ", vc_info);
+			csi2_err_strncat(err_str, cur_str);
+		}
 		if (val & CSIHOST_ERR2_PHYERR_CODEHS) {
 			snprintf(cur_str, CSI_ERRSTR_LEN, "(err code) ");
 			csi2_err_strncat(err_str, cur_str);

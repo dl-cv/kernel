@@ -3679,6 +3679,24 @@ static int ar0521_get_channel_info(struct ar0521 *sensor,
 	return 0;
 }
 
+/*
+ * Calibrated for AR0521 4-lane 1026 Mbps (1 UI = 975 ps) on RK3576 Samsung
+ * DCPHY: per-lane sweeps of DESKEW_CON2 (0x2b020c48/d48/e48/f48, ~30 ps/step)
+ * show transition bands at L0=24..26, L1=22..26, L2=23..26, L3=22..26.
+ * Setting { 9, 8, 8, 8 } centers all four lanes symmetrically in the open eye
+ * instead of leaving the RK3588 EVB default of { 0, 3, 3, 3 }.
+ */
+static const struct rkmodule_csi_dphy_param ar0521_dcphy_param = {
+	.vendor = PHY_VENDOR_SAMSUNG,
+	.lp_vol_ref = 3,
+	.lp_hys_sw = { 3, 0, 0, 0 },
+	.lp_escclk_pol_sel = { 1, 0, 0, 0 },
+	.skew_data_cal_clk = { 9, 8, 8, 8 },
+	.clk_hs_term_sel = 2,
+	.data_hs_term_sel = { 2, 2, 2, 2 },
+	.reserved = { 0 },
+};
+
 static long ar0521_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
 	struct ar0521 *sensor = to_ar0521(sd);
@@ -3689,6 +3707,9 @@ static long ar0521_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	switch (cmd) {
 	case RKMODULE_GET_MODULE_INFO:
 		ar0521_get_module_inf(sensor, (struct rkmodule_inf *)arg);
+		break;
+	case RKMODULE_GET_CSI_DPHY_PARAM:
+		*(struct rkmodule_csi_dphy_param *)arg = ar0521_dcphy_param;
 		break;
 	case RKMODULE_GET_HDR_CFG:
 		mutex_lock(&sensor->mutex);
@@ -3782,6 +3803,19 @@ static long ar0521_compat_ioctl32(struct v4l2_subdev *sd,
 			return -EFAULT;
 		ret = ar0521_ioctl(sd, cmd, &sync_mode);
 		break;
+	case RKMODULE_GET_CSI_DPHY_PARAM: {
+		struct rkmodule_csi_dphy_param *dphy_param;
+
+		dphy_param = kzalloc(sizeof(*dphy_param), GFP_KERNEL);
+		if (!dphy_param)
+			return -ENOMEM;
+
+		ret = ar0521_ioctl(sd, cmd, dphy_param);
+		if (!ret && copy_to_user(up, dphy_param, sizeof(*dphy_param)))
+			ret = -EFAULT;
+		kfree(dphy_param);
+		break;
+	}
 	default:
 		ret = -ENOIOCTLCMD;
 		break;
