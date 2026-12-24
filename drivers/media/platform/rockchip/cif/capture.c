@@ -26,6 +26,7 @@
 #include <linux/mm.h>
 #include <clocksource/arm_arch_timer.h>
 #include <linux/kfifo.h>
+#include <linux/rkcif-csi2-err.h>
 
 #include "dev.h"
 #include "mipi-csi2.h"
@@ -14101,6 +14102,19 @@ static void rkcif_check_mipi_interlaced_frame_id(struct rkcif_stream *stream)
 	stream->last_fs_interlaced_phase = fs_interlaced_phase;
 }
 
+static bool rkcif_has_online_sditf(struct rkcif_device *cif_dev)
+{
+	int s;
+
+	for (s = 0; s < RKCIF_MAX_SDITF; s++) {
+		if (cif_dev->sditf[s] &&
+		    atomic_read(&cif_dev->sditf[s]->stream_cnt) > 0 &&
+		    cif_dev->sditf[s]->mode.rdbk_mode < RKISP_VICAP_RDBK_AIQ)
+			return true;
+	}
+	return false;
+}
+
 static void rkcif_save_other_intstat_with_combine_mode(struct rkcif_device *cif_dev)
 {
 	struct rkmodule_capture_info *capture_info = &cif_dev->channels[0].capture_info;
@@ -14192,8 +14206,12 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 			}
 			cif_dev->irq_stats.csi_size_err_cnt++;
 			cif_dev->err_state |= RKCIF_ERR_SIZE;
-			if (cif_dev->sditf[0] && cif_dev->sditf[0]->mode.rdbk_mode < RKISP_VICAP_RDBK_AIQ)
+			if (rkcif_has_online_sditf(cif_dev)) {
+				rkcif_csi2_notify_frame_err(
+					RKCIF_CSI2_FRAME_SIZE_ERR_FLAG,
+					cif_dev->csi_host_idx);
 				return;
+			}
 			if (cif_dev->channels[0].capture_info.mode == RKMODULE_MULTI_DEV_COMBINE_ONE) {
 				tmp_csi_host_idx = cif_dev->csi_host_idx;
 				for (i = 0; i < channel->capture_info.multi_dev.dev_num; i++) {

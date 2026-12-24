@@ -1065,6 +1065,15 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		if (stream->id == RKISP_STREAM_MP && dev->cap_dev.wrap_line)
 			return 0;
 		spin_lock_irqsave(&stream->vbq_lock, lock_flags);
+		sof_ns = READ_ONCE(dev->isp_sdev.frm_timestamp);
+		if (state == FRAME_WORK) {
+			u64 target_sof = READ_ONCE(dev->cap_dev.early_done_target_sof_ns);
+
+			if (target_sof && sof_ns != target_sof) {
+				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
+				return 0;
+			}
+		}
 		/*
 		 * wait_line can fire very close to the normal MI frame interrupt.
 		 * If IRQ wins first, FRAME_WORK must not consume the next buffer;
@@ -1290,6 +1299,11 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	}
 
 end:
+	if (buf && state == FRAME_IRQ && stream->id == RKISP_STREAM_MP &&
+	    !stream->frame_early && sof_ns &&
+	    !READ_ONCE(dev->cap_dev.stream[RKISP_STREAM_SP].streaming) &&
+	    !READ_ONCE(dev->cap_dev.stream[RKISP_STREAM_LDC].streaming))
+		rkisp_stream_cancel_early_done_for_sof(dev, sof_ns);
 	if (state == FRAME_WORK)
 		return 0;
 	spin_lock_irqsave(&stream->vbq_lock, lock_flags);

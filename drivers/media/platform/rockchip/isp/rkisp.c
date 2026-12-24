@@ -203,14 +203,16 @@ void rkisp_rx_guard_reset_stats(struct rkisp_device *dev)
 	WRITE_ONCE(dev->rx_last_err_mask, 0);
 }
 
-void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_err)
+static void rkisp_rx_guard_mark_err_mode(struct rkisp_device *dev, u32 err_mask,
+					 bool sync_err, bool allow_drop)
 {
 	int cur, target;
 
 	if (!dev || !err_mask)
 		return;
 
-	if (err_mask & (RKISP_RX_ERR_ISP_SIZE | RKISP_RX_ERR_ISP_DATA_LOSS))
+	if (err_mask & (RKISP_RX_ERR_ISP_SIZE | RKISP_RX_ERR_ISP_DATA_LOSS |
+			RKCIF_CSI2_FRAME_SIZE_ERR_FLAG))
 		atomic_inc(&dev->rx_isp_err_cnt);
 	if (err_mask & RKCIF_CSI2_ERR1_FATAL_MASK)
 		atomic_inc(&dev->rx_mipi_err1_cnt);
@@ -220,6 +222,9 @@ void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_e
 		atomic_inc(&dev->rx_mipi_ecc2_cnt);
 	if (err_mask & RKCIF_CSI2_ERR1_SYNC_MASK)
 		atomic_inc(&dev->rx_mipi_sync_cnt);
+
+	if (!allow_drop)
+		return;
 
 	atomic_or((int)err_mask, &dev->rx_err_flags);
 
@@ -233,6 +238,11 @@ void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_e
 				break;
 		} while (atomic_cmpxchg(&dev->rx_err_drop_extra, cur, target) != cur);
 	}
+}
+
+void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_err)
+{
+	rkisp_rx_guard_mark_err_mode(dev, err_mask, sync_err, true);
 }
 
 static int rkisp_csi2_frame_err_notifier(struct notifier_block *nb,
@@ -251,18 +261,25 @@ static int rkisp_csi2_frame_err_notifier(struct notifier_block *nb,
 		return NOTIFY_OK;
 	}
 
-	if (rkisp_rx_err_grace_ms > 0) {
-		start_ns = READ_ONCE(dev->rx_stream_start_ns);
-		now_ns = ktime_get_ns();
-		if (start_ns && now_ns >= start_ns &&
-		    (now_ns - start_ns) < (u64)rkisp_rx_err_grace_ms * NSEC_PER_MSEC)
-			return NOTIFY_OK;
-	}
+	{
+		bool allow_drop = true;
 
-	err_mask &= RKCIF_CSI2_ERR1_FATAL_MASK;
-	if (err_mask)
-		rkisp_rx_guard_mark_err(dev, err_mask,
-			!!(err_mask & RKCIF_CSI2_ERR1_SYNC_MASK));
+		if (rkisp_rx_err_grace_ms > 0) {
+			start_ns = READ_ONCE(dev->rx_stream_start_ns);
+			now_ns = ktime_get_ns();
+			if (start_ns && now_ns >= start_ns &&
+			    (now_ns - start_ns) < (u64)rkisp_rx_err_grace_ms * NSEC_PER_MSEC)
+				allow_drop = false;
+		}
+
+		err_mask &= RKCIF_CSI2_ERR1_FATAL_MASK | RKCIF_CSI2_FRAME_SIZE_ERR_FLAG;
+		if (err_mask)
+			rkisp_rx_guard_mark_err_mode(
+				dev, err_mask,
+				!!(err_mask & (RKCIF_CSI2_ERR1_SYNC_MASK |
+					       RKCIF_CSI2_FRAME_SIZE_ERR_FLAG)),
+				allow_drop);
+	}
 
 	return NOTIFY_OK;
 }
