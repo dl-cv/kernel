@@ -184,6 +184,7 @@ void rkisp_rx_guard_reset_frame_state(struct rkisp_device *dev)
 		return;
 	atomic_set(&dev->rx_err_flags, 0);
 	atomic_set(&dev->rx_err_drop_extra, 0);
+	WRITE_ONCE(dev->sensor_drop_sof_ns, 0);
 	WRITE_ONCE(dev->rx_stream_start_ns, ktime_get_ns());
 }
 
@@ -262,7 +263,9 @@ static int rkisp_csi2_frame_err_notifier(struct notifier_block *nb,
 	}
 
 	{
-		bool allow_drop = true;
+		/* A discarded frame may never produce an MI interrupt to clear errors. */
+		u64 drop_sof = READ_ONCE(dev->sensor_drop_sof_ns);
+		bool allow_drop = !drop_sof || drop_sof != READ_ONCE(dev->isp_sdev.frm_timestamp);
 
 		if (rkisp_rx_err_grace_ms > 0) {
 			start_ns = READ_ONCE(dev->rx_stream_start_ns);
@@ -5525,8 +5528,7 @@ static void rkisp_dvbm_start_event(struct rkisp_device *dev)
 		rkisp_dvbm_event(dev, CIF_ISP_V_START);
 }
 
-static enum rk_camera_frame_action
-rkisp_cif_input_frame_event(struct rkisp_device *dev, u32 event)
+static bool rkisp_cif_input_frame_event(struct rkisp_device *dev, u32 event)
 {
 	struct v4l2_subdev *input_sd;
 	u32 isp_state;
@@ -5534,10 +5536,10 @@ rkisp_cif_input_frame_event(struct rkisp_device *dev, u32 event)
 	int ret = 0;
 
 	if (!(dev->isp_inp & INP_CIF) || IS_HDR_RDBK(dev->rd_mode))
-		return RK_CAMERA_FRAME_DEFAULT;
+		return false;
 	isp_state = READ_ONCE(dev->isp_state);
 	if (!(isp_state & ISP_START) || (isp_state & ISP_STOP))
-		return RK_CAMERA_FRAME_DEFAULT;
+		return false;
 
 	rcu_read_lock();
 	input_sd = rcu_dereference(dev->cif_input_sd);
@@ -5545,21 +5547,16 @@ rkisp_cif_input_frame_event(struct rkisp_device *dev, u32 event)
 		ret = v4l2_subdev_call(input_sd, core, interrupt_service_routine,
 				       event, &handled);
 	rcu_read_unlock();
-	if (!handled || ret < 0)
-		ret = RK_CAMERA_FRAME_DEFAULT;
-	if (IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_ISP_VERSION_V39) && dev->isp_ver == ISP_V39)
-		rkisp_mp_frame_event(dev, event, ret);
-	return ret;
+	return dev->isp_ver == ISP_V39 && handled && ret > 0;
 }
 
-static void rkisp_sensor_frame_start(struct rkisp_device *dev, bool error,
-				     enum rk_camera_frame_action action)
+static void rkisp_sensor_frame_start(struct rkisp_device *dev, bool error, bool drop)
 {
-	/* A combined error/VS interrupt already notified the sensor once. */
+	/* Combined error/VS already notified the sensor before the new SOF. */
 	if (!error)
-		rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_START);
-	else if (IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_ISP_VERSION_V39) && dev->isp_ver == ISP_V39)
-		rkisp_mp_frame_event(dev, RK_CAMERA_FRAME_START, action);
+		drop = rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_START);
+	if (drop)
+		WRITE_ONCE(dev->sensor_drop_sof_ns, dev->isp_sdev.frm_timestamp);
 }
 
 /****************  Interrupter Handler ****************/
@@ -5679,7 +5676,7 @@ void rkisp_isp_isr(unsigned int isp_mis,
 		ISP2X_3A_RAWHIST_CH1 | ISP2X_3A_RAWHIST_CH2 |
 		ISP2X_3A_RAWAF_SUM | ISP2X_3A_RAWAF_LUM |
 		ISP2X_3A_RAWAWB;
-	enum rk_camera_frame_action action = RK_CAMERA_FRAME_DEFAULT;
+	bool sensor_drop = false;
 	bool sof_event_later = false;
 	/* Simultaneous START and END have no provable order for this bridge. */
 	bool frame_irq_error = !!(isp_mis & (CIF_ISP_DATA_LOSS |
@@ -5717,8 +5714,11 @@ void rkisp_isp_isr(unsigned int isp_mis,
 	v4l2_dbg(3, rkisp_debug, &dev->v4l2_dev,
 		 "isp isr:0x%x, 0x%x\n", isp_mis, isp3a_mis);
 	dev->isp_isr_cnt++;
-	if (frame_irq_error)
-		action = rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_ERROR);
+	if (frame_irq_error) {
+		sensor_drop = rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_ERROR);
+		if (sensor_drop && !(isp_mis & CIF_ISP_V_START))
+			WRITE_ONCE(dev->sensor_drop_sof_ns, dev->isp_sdev.frm_timestamp);
+	}
 	/* start edge of v_sync */
 	if (isp_mis & CIF_ISP_V_START) {
 		if (dev->hw_dev->monitor.is_en) {
@@ -5773,7 +5773,7 @@ void rkisp_isp_isr(unsigned int isp_mis,
 			rkisp_stream_frame_start(dev, isp_mis);
 			if (dev->isp_ver == ISP_V39)
 				rkisp_sditf_sof(dev, isp_mis);
-			rkisp_sensor_frame_start(dev, frame_irq_error, action);
+			rkisp_sensor_frame_start(dev, frame_irq_error, sensor_drop);
 			rkisp_rockit_frame_start(dev);
 		}
 vs_skip:
@@ -5811,9 +5811,7 @@ vs_skip:
 		}
 
 		if (isp_rx_mask)
-			rkisp_rx_guard_mark_err_mode(dev, isp_rx_mask, true,
-						     dev->isp_ver != ISP_V39 ||
-						     action != RK_CAMERA_FRAME_DROP);
+			rkisp_rx_guard_mark_err_mode(dev, isp_rx_mask, true, !sensor_drop);
 
 		if (dev->isp_err_cnt++ > RKISP_CONTI_ERR_MAX) {
 			if (!(dev->isp_state & ISP_ERROR)) {
@@ -5951,7 +5949,7 @@ vs_skip:
 		rkisp_rockit_frame_start(dev);
 		if (dev->isp_ver == ISP_V39)
 			rkisp_sditf_sof(dev, isp_mis);
-		rkisp_sensor_frame_start(dev, frame_irq_error, action);
+		rkisp_sensor_frame_start(dev, frame_irq_error, sensor_drop);
 	}
 
 	if (isp_mis & ISP3X_OUT_FRM_QUARTER) {

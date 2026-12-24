@@ -40,7 +40,6 @@
 #include <linux/rcupdate.h>
 #include <linux/rkcif-csi2-err.h>
 #include <linux/spinlock.h>
-#include <media/rk-camera-frame.h>
 
 #include "capture.h"
 #include "csi.h"
@@ -205,13 +204,6 @@ struct rkisp_hdr {
 	struct rkisp_dummy_buffer dummy_buf[HDR_DMA_MAX][HDR_MAX_DUMMY_BUF];
 };
 
-struct rkisp_mp_frame {
-	u64 sof_ns;
-	u32 sequence;
-	u32 rx_err;
-	enum rk_camera_frame_action action;
-};
-
 /*
  * struct rkisp_device - ISP platform device
  * @base_addr: base register address
@@ -353,12 +345,7 @@ struct rkisp_device {
 	atomic_t rx_isp_err_cnt;
 	u32 rx_last_err_mask;
 	u64 rx_stream_start_ns;
-
-	/* Protected by the main path's vbq_lock. */
-	struct rkisp_mp_frame mp_frame;
-	struct rkisp_mp_frame mp_late_irq;
-	u64 mp_accepted_sof;
-	struct rkisp_buffer *mp_held;
+	u64 sensor_drop_sof_ns;
 };
 
 extern bool rkisp_rx_corrupt_drop;
@@ -371,8 +358,6 @@ void rkisp_rx_guard_mark_err(struct rkisp_device *dev, u32 err_mask, bool sync_e
 int rkisp_rx_guard_register(struct rkisp_device *dev);
 void rkisp_rx_guard_unregister(struct rkisp_device *dev);
 bool rkisp_rx_single_shot_active(struct rkisp_device *dev);
-void rkisp_mp_frame_event(struct rkisp_device *dev, u32 event,
-			  enum rk_camera_frame_action action);
 
 void rkisp_bind_cif_input_sd(struct rkisp_device *dev,
 			     struct v4l2_subdev *sd);

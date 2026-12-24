@@ -320,6 +320,8 @@ struct imx296 {
 	enum imx296_op_mode pending_mode;
 	u32 trigger_pulse_us;
 	u64 trigger_pwm_base_period_ns;
+	/* Transient N-1 trace tag; set only under sensor->mutex by dummy path. */
+	const char *pulse_trace_tag;
 	struct notifier_block trig_frame_notifier;
 	struct completion trig_done;
 	wait_queue_head_t readout_wq;
@@ -603,31 +605,29 @@ static int imx296_trig_frame_notify(struct notifier_block *nb,
 		WRITE_ONCE(sensor->readout_until_ns,
 			   now + imx296_readout_ns(sensor) + IMX296_READOUT_GUARD_NS);
 	if (atomic_read(&sensor->trig_abort)) {
-		event->action = RK_CAMERA_FRAME_DROP;
+		event->drop = true;
 		goto out;
 	}
 
 	if (event->mask == RK_CAMERA_FRAME_START) {
 		if (phase == IMX296_TRIG_WAIT_START && now >= sensor->trig_min_start_ns) {
 			sensor->trig_phase = IMX296_TRIG_WAIT_END;
-			event->action = sensor->trig_flush ? RK_CAMERA_FRAME_DROP :
-							   RK_CAMERA_FRAME_HOLD;
+			event->drop = sensor->trig_flush;
 			goto out;
 		}
 		/* Keep tracking this frame even after waking the failed trigger. */
-		event->action = RK_CAMERA_FRAME_DROP;
+		event->drop = true;
 		err = -EPROTO;
 	} else if (event->mask == RK_CAMERA_FRAME_END) {
 		bool valid = phase == IMX296_TRIG_WAIT_END && !sensor->trig_flush;
 
-		event->action = valid ? RK_CAMERA_FRAME_ACCEPT : RK_CAMERA_FRAME_DROP;
 		WRITE_ONCE(sensor->readout_until_ns, valid ? 0 : now + IMX296_READOUT_GUARD_NS);
 		if (!valid)
 			wake_up_all(&sensor->readout_wq);
 		if (phase == IMX296_TRIG_WAIT_START)
 			err = -EPROTO;
 	} else {
-		event->action = RK_CAMERA_FRAME_DROP;
+		event->drop = true;
 		err = -EIO;
 	}
 
@@ -859,9 +859,9 @@ static int imx296_emit_pulse_locked(struct imx296 *sensor, u32 pulse_us,
 {
 	struct pwm_state state;
 	u64 duty_ns = (u64)pulse_us * NSEC_PER_USEC;
-	bool light = pulse == IMX296_PULSE_USER && sensor->light_source_enabled &&
+	bool light = pulse != IMX296_PULSE_FLUSH && sensor->light_source_enabled &&
 		     sensor->light_source_gpio;
-	bool wait_frame = sensor->streaming && pulse != IMX296_PULSE_DUMMY;
+	bool wait_frame = pulse != IMX296_PULSE_DUMMY;
 	int sync_err = 0;
 	int ret;
 
@@ -876,8 +876,7 @@ static int imx296_emit_pulse_locked(struct imx296 *sensor, u32 pulse_us,
 #endif
 	state.enabled = true;
 
-	ret = imx296_prepare_pulse(sensor, duty_ns,
-				   wait_frame ? pulse : IMX296_PULSE_DUMMY, light);
+	ret = imx296_prepare_pulse(sensor, duty_ns, pulse, light);
 	if (ret)
 		return ret;
 	ret = pwm_apply_state(sensor->trigger_pwm, &state);
@@ -911,10 +910,11 @@ static int imx296_emit_pulse_locked(struct imx296 *sensor, u32 pulse_us,
 	return sync_err;
 }
 
-static int imx296_trigger_once_locked(struct imx296 *sensor, u32 pulse_us, const char *dummy)
+static int imx296_trigger_once_locked(struct imx296 *sensor)
 {
-	enum imx296_pulse pulse = dummy ? IMX296_PULSE_DUMMY : IMX296_PULSE_USER;
+	enum imx296_pulse pulse;
 	bool retry = false;
+	u32 pulse_us;
 	int ret;
 
 	if (!sensor->trigger_pwm)
@@ -934,6 +934,11 @@ static int imx296_trigger_once_locked(struct imx296 *sensor, u32 pulse_us, const
 		return 0;
 	}
 
+	pulse_us = clamp_t(u32, sensor->trigger_pulse_us,
+			   IMX296_TRIGGER_PULSE_US_MIN,
+			   IMX296_TRIGGER_PULSE_US_MAX);
+	pulse = sensor->streaming && !sensor->pulse_trace_tag ?
+		IMX296_PULSE_USER : IMX296_PULSE_DUMMY;
 	ret = imx296_emit_pulse_locked(sensor, pulse_us, pulse, &retry);
 	if (retry) {
 		dev_warn_ratelimited(sensor->dev,
@@ -950,7 +955,8 @@ static int imx296_trigger_once_locked(struct imx296 *sensor, u32 pulse_us, const
 
 	{
 		u64 xseq = (u64)atomic64_inc_return(&imx296_xtrig_seq);
-		const char *tag = dummy ?: "user";
+		const char *tag = sensor->pulse_trace_tag ?
+			sensor->pulse_trace_tag : "user";
 		const char *mode_name = imx296_op_mode_name(
 			sensor->streaming ? sensor->active_mode :
 					    sensor->pending_mode);
@@ -967,26 +973,70 @@ static int imx296_trigger_once_locked(struct imx296 *sensor, u32 pulse_us, const
 	return 0;
 }
 
-/* Entry and ROI use a short pulse. Exit keeps the user's exposure width. */
-static void imx296_dummy_trigger_locked(struct imx296 *sensor, u32 pulse_us, const char *reason)
+/*
+ * Emit one XTRIG without light-source side effects so an open fast-trigger
+ * frame can finish readout. Caller must hold sensor->mutex.
+ *
+ * Enter-FT / ROI-boundary dummies temporarily force IMX296_DUMMY_PULSE_US so
+ * drain is not stretched by a leftover multi-10ms user exposure width.
+ * leave/stream-off keep the current pulse_us (may be long) and always wait
+ * IMX296_XTRIG_CLOSE_FRAME_WAIT_US for the open frame to close.
+ */
+static int imx296_dummy_trigger_locked(struct imx296 *sensor, const char *reason)
 {
+	bool saved_light_en;
+	bool short_pulse;
+	u32 saved_pulse_us = 0;
 	u32 wait_us = IMX296_XTRIG_CLOSE_FRAME_WAIT_US;
+	u32 done_pulse_us;
 	int ret;
 
-	if (!sensor->trigger_pwm)
-		return;
+	if (!sensor->trigger_pwm) {
+		dev_dbg(sensor->dev,
+			"dummy trigger skipped (no pwm) reason=%s\n", reason);
+		return -ENODEV;
+	}
 
-	ret = imx296_trigger_once_locked(sensor, pulse_us, reason);
+	if (!sensor->streaming ||
+	    sensor->active_mode != IMX296_XTRIG_ONE_SHOT) {
+		dev_dbg(sensor->dev,
+			"dummy trigger skipped (streaming=%u active=%s) reason=%s\n",
+			sensor->streaming,
+			imx296_op_mode_name(sensor->active_mode), reason);
+		return 0;
+	}
+
+	/* Short pulse only for enter-FT / ROI drain — not a latency shortcut. */
+	short_pulse = reason &&
+		      (!strcmp(reason, "enter-fast-trigger") ||
+		       !strcmp(reason, "enter-fast-trigger-2") ||
+		       !strcmp(reason, "enter-fast-trigger-3") ||
+		       !strcmp(reason, "roi-boundary"));
+
+	saved_light_en = sensor->light_source_enabled;
+	sensor->light_source_enabled = false;
+	if (short_pulse) {
+		saved_pulse_us = sensor->trigger_pulse_us;
+		sensor->trigger_pulse_us = IMX296_DUMMY_PULSE_US;
+	}
+	sensor->pulse_trace_tag = reason;
+	ret = imx296_trigger_once_locked(sensor);
+	sensor->pulse_trace_tag = NULL;
+	done_pulse_us = short_pulse ? IMX296_DUMMY_PULSE_US : sensor->trigger_pulse_us;
+	if (short_pulse)
+		sensor->trigger_pulse_us = saved_pulse_us;
+	sensor->light_source_enabled = saved_light_en;
 	if (ret) {
 		dev_warn(sensor->dev,
 			 "dummy trigger failed (%d) reason=%s\n", ret, reason);
-		return;
+		return ret;
 	}
 
 	usleep_range(wait_us, wait_us + 5000U);
 	imx296_n1trace_info(sensor->dev,
 			    "n1trace dummy done reason=%s wait_us=%u pulse_us=%u t_ns=%llu\n",
-			    reason, wait_us, pulse_us, ktime_get_ns());
+			    reason, wait_us, done_pulse_us, ktime_get_ns());
+	return 0;
 }
 
 static int imx296_set_ctrl(struct v4l2_ctrl *ctrl);
@@ -1153,7 +1203,7 @@ static ssize_t trigger_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	mutex_lock(&sensor->mutex);
-	ret = imx296_trigger_once_locked(sensor, sensor->trigger_pulse_us, NULL);
+	ret = imx296_trigger_once_locked(sensor);
 	mutex_unlock(&sensor->mutex);
 
 	return ret ? ret : count;
@@ -1936,9 +1986,6 @@ static int imx296_stream_on(struct imx296 *sensor)
 
 	imx296_log_stream_state_locked(sensor, ret ? "after-on-error" : "after-on");
 
-	if (ret)
-		return ret;
-
 	__v4l2_ctrl_grab(sensor->vflip, 1);
 	__v4l2_ctrl_grab(sensor->hflip, 1);
 
@@ -1952,38 +1999,10 @@ static int imx296_stream_off(struct imx296 *sensor)
 	imx296_write(sensor, IMX296_CTRL0A, IMX296_CTRL0A_XMSTA, &ret);
 	imx296_write(sensor, IMX296_CTRL00, IMX296_CTRL00_STANDBY, &ret);
 
-	/* XMSTA may already be set when entering standby fails. */
-	if (ret && sensor->streaming && !imx296_stream_on(sensor))
-		return ret;
-
-	sensor->streaming = false;
 	__v4l2_ctrl_grab(sensor->vflip, 0);
 	__v4l2_ctrl_grab(sensor->hflip, 0);
 
 	return ret;
-}
-
-static int imx296_start_mode(struct imx296 *sensor, enum imx296_op_mode mode)
-{
-	int ret;
-
-	ret = imx296_apply_mode_regs_locked(sensor, mode);
-	if (!ret)
-		ret = imx296_restore_ctrls_for_mode_locked(sensor, mode);
-	if (!ret)
-		ret = imx296_stream_on(sensor);
-	return ret;
-}
-
-static void imx296_enter_fast_trigger(struct imx296 *sensor)
-{
-	/* Free-run may have left the light continuously on. */
-	imx296_light_source_set_locked(sensor, false);
-	/* The first dummy may only close the previous mode's last frame. */
-	imx296_dummy_trigger_locked(sensor, IMX296_DUMMY_PULSE_US, "enter-fast-trigger");
-	imx296_dummy_trigger_locked(sensor, IMX296_DUMMY_PULSE_US, "enter-fast-trigger-2");
-	imx296_dummy_trigger_locked(sensor, IMX296_DUMMY_PULSE_US, "enter-fast-trigger-3");
-	imx296_set_trigger_ready(sensor, true);
 }
 
 static int imx296_quick_stream(struct imx296 *sensor, bool on)
@@ -2046,27 +2065,28 @@ static int imx296_mode_switch(struct imx296 *sensor,
 	 * before STANDBY so CIF/ISP do not keep a half-written buffer that later
 	 * surfaces as a green frame when returning to free-run / monitor.
 	 */
-	imx296_set_trigger_ready(sensor, false);
-	if (old_mode == IMX296_XTRIG_ONE_SHOT)
-		imx296_dummy_trigger_locked(sensor, sensor->trigger_pulse_us,
-					    "leave-fast-trigger");
+	if (old_mode == IMX296_XTRIG_ONE_SHOT) {
+		imx296_set_trigger_ready(sensor, false);
+		imx296_dummy_trigger_locked(sensor, "leave-fast-trigger");
+	}
 
 	ret = imx296_stream_off(sensor);
-	if (ret) {
-		if (sensor->streaming && old_mode == IMX296_XTRIG_ONE_SHOT)
-			imx296_set_trigger_ready(sensor, true);
+	if (ret)
 		goto out_pm;
-	}
 
-	ret = imx296_start_mode(sensor, new_mode);
-	if (ret) {
-		if (!imx296_start_mode(sensor, old_mode)) {
-			sensor->streaming = true;
-			if (old_mode == IMX296_XTRIG_ONE_SHOT)
-				imx296_enter_fast_trigger(sensor);
-		}
+	sensor->streaming = false;
+
+	ret = imx296_apply_mode_regs_locked(sensor, new_mode);
+	if (ret)
 		goto out_pm;
-	}
+
+	ret = imx296_restore_ctrls_for_mode_locked(sensor, new_mode);
+	if (ret)
+		goto out_pm;
+
+	ret = imx296_stream_on(sensor);
+	if (ret)
+		goto out_pm;
 
 	sensor->active_mode = new_mode;
 	sensor->streaming = true;
@@ -2090,10 +2110,17 @@ static int imx296_mode_switch(struct imx296 *sensor,
 	 * pulse so that invalid frame is closed and discarded before userspace
 	 * triggers. ISP skip_frame also drops the first completed buffers.
 	 */
-	if (new_mode == IMX296_XTRIG_ONE_SHOT)
-		imx296_enter_fast_trigger(sensor);
-	else if (sensor->light_source_enabled)
+	if (old_mode != IMX296_XTRIG_ONE_SHOT &&
+	    new_mode == IMX296_XTRIG_ONE_SHOT) {
+		imx296_light_source_set_locked(sensor, false);
+		imx296_dummy_trigger_locked(sensor, "enter-fast-trigger");
+		/* Extra pulses: first dummy often only closes the free-run tail. */
+		imx296_dummy_trigger_locked(sensor, "enter-fast-trigger-2");
+		imx296_dummy_trigger_locked(sensor, "enter-fast-trigger-3");
+		imx296_set_trigger_ready(sensor, true);
+	} else if (sensor->light_source_enabled) {
 		imx296_light_source_set_locked(sensor, true);
+	}
 
 	imx296_n1trace_info(sensor->dev,
 		 "n1trace mode_switch end %s->%s active=%s streaming=%u ret=%d xtrig_seq=%llu t_ns=%llu\n",
@@ -2107,10 +2134,10 @@ static int imx296_mode_switch(struct imx296 *sensor,
 out_pm:
 	pm_runtime_put(sensor->dev);
 	if (!sensor->streaming) {
-		/* Both the switch and recovery failed. Release the stream reference. */
-		imx296_light_source_set_locked(sensor, false);
 		pm_runtime_mark_last_busy(sensor->dev);
 		pm_runtime_put_autosuspend(sensor->dev);
+	} else if (ret && old_mode == IMX296_XTRIG_ONE_SHOT) {
+		imx296_set_trigger_ready(sensor, true);
 	}
 restore_mode:
 	if (ret) {
@@ -2253,13 +2280,15 @@ static int imx296_s_stream(struct v4l2_subdev *sd, int enable)
 		 * Close any open fast-trigger frame before STANDBY so the last
 		 * ISP buffer is not left half-written (green) across STREAMOFF.
 		 */
-		imx296_set_trigger_ready(sensor, false);
-		if (sensor->active_mode == IMX296_XTRIG_ONE_SHOT)
-			imx296_dummy_trigger_locked(sensor, sensor->trigger_pulse_us, "stream-off");
+		if (sensor->active_mode == IMX296_XTRIG_ONE_SHOT) {
+			imx296_set_trigger_ready(sensor, false);
+			imx296_dummy_trigger_locked(sensor, "stream-off");
+		}
 
 		ret = imx296_stream_off(sensor);
-		if (!sensor->streaming) {
-			imx296_light_source_set_locked(sensor, false);
+		imx296_light_source_set_locked(sensor, false);
+		if (!ret) {
+			sensor->streaming = false;
 			pm_runtime_mark_last_busy(sensor->dev);
 			pm_runtime_put_autosuspend(sensor->dev);
 		} else if (sensor->active_mode == IMX296_XTRIG_ONE_SHOT) {
@@ -2276,17 +2305,25 @@ static int imx296_s_stream(struct v4l2_subdev *sd, int enable)
 
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret < 0)
-		goto err_mode;
+		goto unlock;
 
 	ret = imx296_setup(sensor);
 	if (ret)
 		goto err_pm;
 
-	ret = imx296_light_source_init_locked(sensor);
+	ret = imx296_apply_mode_regs_locked(sensor, sensor->pending_mode);
 	if (ret)
 		goto err_pm;
 
-	ret = imx296_start_mode(sensor, sensor->pending_mode);
+	ret = imx296_restore_ctrls_for_mode_locked(sensor, sensor->pending_mode);
+	if (ret)
+		goto err_pm;
+
+	ret = imx296_stream_on(sensor);
+	if (ret)
+		goto err_pm;
+
+	ret = imx296_light_source_init_locked(sensor);
 	if (ret)
 		goto err_pm;
 
@@ -2306,7 +2343,7 @@ static int imx296_s_stream(struct v4l2_subdev *sd, int enable)
 				     IMX296_ROI_INVALID_FRAME_WAIT_US + 5000U);
 			sensor->roi_boundary_pending = false;
 		} else if (sensor->active_mode == IMX296_XTRIG_ONE_SHOT) {
-			imx296_dummy_trigger_locked(sensor, IMX296_DUMMY_PULSE_US, "roi-boundary");
+			imx296_dummy_trigger_locked(sensor, "roi-boundary");
 			sensor->roi_boundary_pending = false;
 		}
 	}
@@ -2318,8 +2355,12 @@ static int imx296_s_stream(struct v4l2_subdev *sd, int enable)
 	 * userspace XTRIG only closes a half-open frame and phase locks at N-1.
 	 * Always drain three short light-free pulses after any FT stream-on.
 	 */
-	if (sensor->active_mode == IMX296_XTRIG_ONE_SHOT)
-		imx296_enter_fast_trigger(sensor);
+	if (sensor->active_mode == IMX296_XTRIG_ONE_SHOT) {
+		imx296_dummy_trigger_locked(sensor, "enter-fast-trigger");
+		imx296_dummy_trigger_locked(sensor, "enter-fast-trigger-2");
+		imx296_dummy_trigger_locked(sensor, "enter-fast-trigger-3");
+		imx296_set_trigger_ready(sensor, true);
+	}
 
 	if (sensor->active_mode == IMX296_FREE_RUN && sensor->light_source_enabled)
 		imx296_light_source_set_locked(sensor, true);
@@ -2327,10 +2368,9 @@ static int imx296_s_stream(struct v4l2_subdev *sd, int enable)
 	goto unlock;
 
 err_pm:
-	pm_runtime_put_sync(sensor->dev);
-err_mode:
 	atomic_set(&imx296_fast_trigger_mode,
 		   sensor->active_mode == IMX296_XTRIG_ONE_SHOT);
+	pm_runtime_put_sync(sensor->dev);
 unlock:
 	if (!enable)
 		atomic_dec(&sensor->trig_abort);
@@ -3184,7 +3224,6 @@ static void imx296_remove(struct i2c_client *client)
 
 	imx296_abort_trigger(sensor);
 	devm_device_remove_group(sensor->dev, &imx296_attr_group);
-	atomic_set(&imx296_fast_trigger_mode, 0);
 	atomic_set(&imx296_default_bls_12bit, 0);
 	rk_camera_frame_unregister(&sensor->trig_frame_notifier);
 	v4l2_async_unregister_subdev(sd);

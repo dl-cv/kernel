@@ -1028,122 +1028,23 @@ static int isp_frame_end(struct rkisp_stream *stream, u32 irq)
 	return 0;
 }
 
-static void rkisp_publish_buffer(struct rkisp_stream *stream, struct rkisp_buffer *buf, u32 state)
-{
-	struct rkisp_device *dev = stream->ispdev;
-	struct rkisp_stream *vir = &dev->cap_dev.stream[RKISP_STREAM_VIR];
-	u64 ns = ktime_get_ns();
-	unsigned long lock_flags;
-
-	stream->dbg.interval = ns - stream->dbg.timestamp;
-	stream->dbg.delay = ns - buf->vb.vb2_buf.timestamp;
-	stream->dbg.timestamp = ns;
-	stream->dbg.id = buf->vb.sequence;
-	if (dev->cap_dev.is_done_early && stream->id == RKISP_STREAM_MP) {
-		WRITE_ONCE(dev->cap_dev.early_done_diag_pub,
-			   READ_ONCE(dev->cap_dev.early_done_diag_pub) + 1);
-		rkisp_n1trace_info(&dev->v4l2_dev,
-				   "n1trace mi_pub state=%s vb_seq=%u early=%d drop_left=%u warm=%u gate=%u pub=%u sof=%llu t_ns=%llu\n",
-				   state == FRAME_WORK ? "WORK" :
-				   state == FRAME_IRQ ? "IRQ" : "OTH",
-				   buf->vb.sequence, stream->frame_early,
-				   READ_ONCE(dev->cap_dev.early_done_drop_left),
-				   READ_ONCE(dev->cap_dev.early_done_warmup_left),
-				   READ_ONCE(dev->cap_dev.early_done_pub_gate_left),
-				   READ_ONCE(dev->cap_dev.early_done_diag_pub),
-				   buf->vb.vb2_buf.timestamp, ns);
-	}
-
-	if (vir->streaming && vir->conn_id == stream->id) {
-		spin_lock_irqsave(&vir->vbq_lock, lock_flags);
-		list_add_tail(&buf->queue, &dev->cap_dev.vir_cpy.queue);
-		spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
-		if (!completion_done(&dev->cap_dev.vir_cpy.cmpl))
-			complete(&dev->cap_dev.vir_cpy.cmpl);
-	} else {
-		rkisp_stream_buf_done(stream, buf);
-	}
-}
-
 /*
- * The sensor's verdict belongs to this input and this SOF. A missing END
- * invalidates only the held buffer. Never carry a drop count to a later SOF.
+ * This function is called when a frame end come. The next frame
+ * is processing and we should set up buffer for next-next frame,
+ * otherwise it will overflow.
  */
-void rkisp_mp_frame_event(struct rkisp_device *dev, u32 event,
-			  enum rk_camera_frame_action action)
-{
-	struct rkisp_stream *mp = &dev->cap_dev.stream[RKISP_STREAM_MP];
-	struct rkisp_mp_frame *frame = &dev->mp_frame;
-	struct rkisp_buffer *publish = NULL;
-	unsigned long flags;
 
-	if (!action && !READ_ONCE(frame->action))
+static inline void rkisp_rx_guard_drain_late_irq(struct rkisp_device *dev,
+						 struct rkisp_stream *stream,
+						 u32 state)
+{
+	u32 late_err;
+
+	if (state != FRAME_IRQ || stream->id != RKISP_STREAM_MP)
 		return;
-
-	spin_lock_irqsave(&mp->vbq_lock, flags);
-	if (!READ_ONCE(mp->streaming) || READ_ONCE(mp->stopping))
-		goto out;
-	if (frame->action == RK_CAMERA_FRAME_HOLD) {
-		if (action == RK_CAMERA_FRAME_ACCEPT) {
-			/* MI may still be filling in metadata when the next SOF arrives. */
-			dev->mp_accepted_sof = frame->sof_ns;
-			WRITE_ONCE(frame->action, RK_CAMERA_FRAME_ACCEPT);
-		} else {
-			WRITE_ONCE(frame->action, RK_CAMERA_FRAME_DROP);
-		}
-		if (dev->mp_held) {
-			if (frame->action == RK_CAMERA_FRAME_ACCEPT)
-				publish = dev->mp_held;
-			else
-				list_add_tail(&dev->mp_held->queue, &mp->buf_queue);
-			dev->mp_held = NULL;
-		}
-	} else if (event == RK_CAMERA_FRAME_ERROR && action == RK_CAMERA_FRAME_DROP &&
-		   frame->action == RK_CAMERA_FRAME_DEFAULT) {
-		/* An error can replace the first SOF. Do not publish its MI buffer. */
-		WRITE_ONCE(frame->action, RK_CAMERA_FRAME_DROP);
-	}
-	if (event == RK_CAMERA_FRAME_START) {
-		/* MI and ISP have separate IRQs. Preserve an unacknowledged FE. */
-		if (frame->sof_ns && !dev->mp_late_irq.sof_ns &&
-		    (rkisp_read(dev, CIF_MI_MIS, true) & CIF_MI_MP_FRAME)) {
-			dev->mp_late_irq = *frame;
-			dev->mp_late_irq.rx_err = atomic_xchg(&dev->rx_err_flags, 0);
-		} else if (frame->action == RK_CAMERA_FRAME_DROP) {
-			/* No MP buffer or no MI interrupt for the discarded frame. */
-			atomic_set(&dev->rx_err_flags, 0);
-		}
-		WRITE_ONCE(frame->action, action);
-		frame->sof_ns = action ? dev->isp_sdev.frm_timestamp : 0;
-		frame->sequence = atomic_read(&dev->isp_sdev.frm_sync_seq) - 1;
-	}
-out:
-	spin_unlock_irqrestore(&mp->vbq_lock, flags);
-	if (publish)
-		rkisp_publish_buffer(mp, publish, mp->frame_early ? FRAME_WORK : FRAME_IRQ);
-}
-
-/* Snapshot the verdict and acknowledge the corresponding IRQ atomically. */
-static struct rkisp_mp_frame rkisp_mp_frame_locked(struct rkisp_stream *stream, u32 state)
-{
-	struct rkisp_device *dev = stream->ispdev;
-	struct rkisp_mp_frame frame = {};
-
-	if (stream->id != RKISP_STREAM_MP || state == FRAME_INIT)
-		return frame;
-
-	frame = dev->mp_frame;
-	if (state == FRAME_IRQ) {
-		mi_frame_end_int_clear(stream);
-		if (dev->mp_late_irq.sof_ns) {
-			frame = dev->mp_late_irq;
-			dev->mp_late_irq.sof_ns = 0;
-			return frame;
-		}
-		if (frame.action)
-			frame.rx_err = atomic_xchg(&dev->rx_err_flags, 0);
-	}
-	return frame;
+	late_err = atomic_xchg(&dev->rx_err_flags, 0);
+	if (late_err)
+		WRITE_ONCE(dev->rx_last_err_mask, late_err);
 }
 
 static int mi_frame_end(struct rkisp_stream *stream, u32 state)
@@ -1152,8 +1053,8 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	struct capture_fmt *isp_fmt = &stream->out_isp_fmt;
 	unsigned long lock_flags = 0;
 	struct rkisp_buffer *buf = NULL;
-	struct rkisp_mp_frame frame;
 	u64 sof_ns = READ_ONCE(dev->isp_sdev.frm_timestamp);
+	bool sensor_drop;
 	u32 i, seq;
 
 	if (stream->id == RKISP_STREAM_VIR)
@@ -1162,19 +1063,14 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 	if (dev->cap_dev.is_done_early &&
 	    (state == FRAME_IRQ || state == FRAME_WORK)) {
 		/* skip mainpath wrap mode */
-		if (stream->id == RKISP_STREAM_MP && dev->cap_dev.wrap_line) {
-			if (state == FRAME_IRQ)
-				mi_frame_end_int_clear(stream);
+		if (stream->id == RKISP_STREAM_MP && dev->cap_dev.wrap_line)
 			return 0;
-		}
 		spin_lock_irqsave(&stream->vbq_lock, lock_flags);
-		frame = rkisp_mp_frame_locked(stream, state);
-		sof_ns = frame.sof_ns ?: READ_ONCE(dev->isp_sdev.frm_timestamp);
+		sof_ns = READ_ONCE(dev->isp_sdev.frm_timestamp);
 		if (state == FRAME_WORK) {
 			u64 target_sof = READ_ONCE(dev->cap_dev.early_done_target_sof_ns);
 
-			if ((target_sof && sof_ns != target_sof) ||
-			    (stream->id == RKISP_STREAM_MP && dev->mp_late_irq.sof_ns)) {
+			if (target_sof && sof_ns != target_sof) {
 				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
 				return 0;
 			}
@@ -1186,33 +1082,46 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		 * SOF timestamp uniquely identifies both callbacks as one frame.
 		 */
 		if (sof_ns && stream->early_done_sof_ns == sof_ns) {
-			/* A late IRQ must not replace a buffer already advanced at SOF. */
-			bool advanced = frame.sof_ns && stream->curr_buf;
-
 			spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
-			if (state == FRAME_WORK || advanced)
-				return 0;
-			goto end;
+			if (state == FRAME_IRQ) {
+				rkisp_rx_guard_drain_late_irq(dev, stream, state);
+				goto end;
+			}
+			return 0;
 		}
-		if (state == FRAME_WORK && frame.action && stream->curr_buf)
-			frame.rx_err = atomic_xchg(&dev->rx_err_flags, 0);
-		stream->frame_early = state == FRAME_WORK || !stream->curr_buf;
+		if (state == FRAME_IRQ && stream->curr_buf)
+			stream->frame_early = false;
+		else
+			stream->frame_early = true;
 		buf = stream->curr_buf;
 		stream->curr_buf = NULL;
 		if (buf && sof_ns)
 			stream->early_done_sof_ns = sof_ns;
 		spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
+		if ((!stream->frame_early && state == FRAME_WORK) ||
+		    (stream->frame_early && state == FRAME_IRQ)) {
+			rkisp_rx_guard_drain_late_irq(dev, stream, state);
+			goto end;
+		}
 	} else {
 		spin_lock_irqsave(&stream->vbq_lock, lock_flags);
-		frame = rkisp_mp_frame_locked(stream, state);
-		sof_ns = frame.sof_ns ?: sof_ns;
 		buf = stream->curr_buf;
 		stream->curr_buf = NULL;
 		spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
 	}
 
+	/*
+	 * Match this input's SOF on both WORK and IRQ. Never carry a drop
+	 * forward if MI had no buffer or missed a completion.
+	 */
+	sensor_drop = stream->id == RKISP_STREAM_MP && state != FRAME_INIT &&
+		      sof_ns && sof_ns == READ_ONCE(dev->sensor_drop_sof_ns);
+	if (!buf && sensor_drop && sof_ns == READ_ONCE(dev->isp_sdev.frm_timestamp))
+		rkisp_rx_guard_drain_late_irq(dev, stream, state);
+
 	if (buf) {
 		struct vb2_buffer *vb2_buf = &buf->vb.vb2_buf;
+		struct rkisp_stream *vir = &dev->cap_dev.stream[RKISP_STREAM_VIR];
 		u64 ns = 0;
 		bool ft_diag = dev->cap_dev.is_done_early &&
 			       stream->id == RKISP_STREAM_MP;
@@ -1277,10 +1186,13 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 						  ktime_get_ns());
 				}
 			}
-			if (quarantine || frame.action == RK_CAMERA_FRAME_DROP) {
-				if (!frame.action)
+			/* Recycle before rx_guard can count a known interference frame. */
+			if (quarantine || sensor_drop) {
+				if (quarantine ||
+				    sof_ns == READ_ONCE(dev->isp_sdev.frm_timestamp)) {
 					atomic_set(&dev->rx_err_flags, 0);
-				atomic_set(&dev->rx_err_drop_extra, 0);
+					atomic_set(&dev->rx_err_drop_extra, 0);
+				}
 				spin_lock_irqsave(&stream->vbq_lock, lock_flags);
 				list_add_tail(&buf->queue, &stream->buf_queue);
 				spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
@@ -1288,8 +1200,7 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 			}
 		}
 		if (stream->id == RKISP_STREAM_MP) {
-			u32 rx_err = frame.action ? frame.rx_err :
-				     atomic_xchg(&dev->rx_err_flags, 0);
+			u32 rx_err = atomic_xchg(&dev->rx_err_flags, 0);
 			bool single_shot = rkisp_rx_single_shot_active(dev);
 			bool drop_extra = false;
 
@@ -1333,12 +1244,7 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 			goto end;
 		}
 
-		if (frame.sof_ns) {
-			seq = frame.sequence;
-			ns = frame.sof_ns;
-		} else {
-			rkisp_dmarx_get_frame(dev, &seq, NULL, &ns, true);
-		}
+		rkisp_dmarx_get_frame(dev, &seq, NULL, &ns, true);
 		if (!ns)
 			ns = ktime_get_ns();
 
@@ -1378,30 +1284,37 @@ static int mi_frame_end(struct rkisp_stream *stream, u32 state)
 		}
 		buf->vb.sequence = seq;
 		buf->vb.vb2_buf.timestamp = ns;
-		if (frame.action == RK_CAMERA_FRAME_HOLD) {
-			/* MI or the early timer won the race with the sensor's END. */
-			spin_lock_irqsave(&stream->vbq_lock, lock_flags);
-			if (dev->mp_accepted_sof == sof_ns)
-				frame.action = RK_CAMERA_FRAME_ACCEPT;
-			else if (dev->mp_frame.sof_ns == sof_ns && !dev->mp_held &&
-				 dev->mp_frame.action == RK_CAMERA_FRAME_HOLD)
-				dev->mp_held = buf;
-			else
-				list_add_tail(&buf->queue, &stream->buf_queue);
-			spin_unlock_irqrestore(&stream->vbq_lock, lock_flags);
-			if (frame.action != RK_CAMERA_FRAME_ACCEPT)
-				goto end;
+		ns = ktime_get_ns();
+		stream->dbg.interval = ns - stream->dbg.timestamp;
+		stream->dbg.delay = ns - dev->isp_sdev.frm_timestamp;
+		stream->dbg.timestamp = ns;
+		stream->dbg.id = seq;
+		if (ft_diag) {
+			WRITE_ONCE(dev->cap_dev.early_done_diag_pub,
+				   READ_ONCE(dev->cap_dev.early_done_diag_pub) + 1);
+			rkisp_n1trace_info(&dev->v4l2_dev,
+				  "n1trace mi_pub state=%s vb_seq=%u early=%d drop_left=%u warm=%u gate=%u pub=%u sof=%llu t_ns=%llu\n",
+				  state == FRAME_WORK ? "WORK" :
+				  state == FRAME_IRQ ? "IRQ" : "OTH",
+				  seq, stream->frame_early,
+				  READ_ONCE(dev->cap_dev.early_done_drop_left),
+				  READ_ONCE(dev->cap_dev.early_done_warmup_left),
+				  READ_ONCE(dev->cap_dev.early_done_pub_gate_left),
+				  READ_ONCE(dev->cap_dev.early_done_diag_pub),
+				  sof_ns, ns);
 		}
-		rkisp_publish_buffer(stream, buf, state);
+		if (vir->streaming && vir->conn_id == stream->id) {
+			spin_lock_irqsave(&vir->vbq_lock, lock_flags);
+			list_add_tail(&buf->queue, &dev->cap_dev.vir_cpy.queue);
+			spin_unlock_irqrestore(&vir->vbq_lock, lock_flags);
+			if (!completion_done(&dev->cap_dev.vir_cpy.cmpl))
+				complete(&dev->cap_dev.vir_cpy.cmpl);
+		} else {
+			rkisp_stream_buf_done(stream, buf);
+		}
 	}
 
 end:
-	if (!buf && state == FRAME_IRQ && dev->cap_dev.is_done_early) {
-		if (!frame.action && stream->id == RKISP_STREAM_MP)
-			frame.rx_err = atomic_xchg(&dev->rx_err_flags, 0);
-		if (frame.rx_err)
-			WRITE_ONCE(dev->rx_last_err_mask, frame.rx_err);
-	}
 	if (buf && state == FRAME_IRQ && stream->id == RKISP_STREAM_MP &&
 	    !stream->frame_early && sof_ns &&
 	    !READ_ONCE(dev->cap_dev.stream[RKISP_STREAM_SP].streaming) &&
@@ -1613,17 +1526,6 @@ static void destroy_buf_queue(struct rkisp_stream *stream,
 	struct rkisp_buffer *buf;
 
 	spin_lock_irqsave(&stream->vbq_lock, lock_flags);
-	if (stream->id == RKISP_STREAM_MP) {
-		struct rkisp_device *dev = stream->ispdev;
-
-		if (dev->mp_held)
-			list_add_tail(&dev->mp_held->queue, &stream->buf_queue);
-		dev->mp_held = NULL;
-		WRITE_ONCE(dev->mp_frame.action, RK_CAMERA_FRAME_DEFAULT);
-		dev->mp_frame.sof_ns = 0;
-		dev->mp_accepted_sof = 0;
-		dev->mp_late_irq.sof_ns = 0;
-	}
 	if (stream->curr_buf) {
 		list_add_tail(&stream->curr_buf->queue, &stream->buf_queue);
 		if (stream->curr_buf == stream->next_buf)
@@ -1993,13 +1895,9 @@ void rkisp_mi_v39_isr(u32 mis_val, struct rkisp_device *dev)
 		if (!(mis_val & CIF_MI_FRAME(stream)))
 			continue;
 
-		if (stream->id != RKISP_STREAM_MP)
-			mi_frame_end_int_clear(stream);
+		mi_frame_end_int_clear(stream);
 
 		if (stream->stopping) {
-			if (stream->id == RKISP_STREAM_MP)
-				mi_frame_end_int_clear(stream);
-
 			/*
 			 * Make sure stream is actually stopped, whose state
 			 * can be read from the shadow register, before

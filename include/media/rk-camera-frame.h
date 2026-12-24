@@ -16,23 +16,14 @@
 
 struct fwnode_handle;
 
-/* Synchronous disposition of the notifying input's main-path frame. */
-enum rk_camera_frame_action {
-	RK_CAMERA_FRAME_DEFAULT,
-	RK_CAMERA_FRAME_HOLD,
-	RK_CAMERA_FRAME_ACCEPT,
-	RK_CAMERA_FRAME_DROP,
-};
-
 struct rk_camera_frame_event {
 	struct fwnode_handle *terminal;
 	u32 mask;
-	enum rk_camera_frame_action action;
+	bool drop; /* Discard this input frame on the ISP main path. */
 };
 
 int rk_camera_frame_register(struct notifier_block *nb);
 int rk_camera_frame_unregister(struct notifier_block *nb);
-enum rk_camera_frame_action
-rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask);
+bool rk_camera_frame_notify(struct fwnode_handle *terminal, u32 mask);
 
 #endif
