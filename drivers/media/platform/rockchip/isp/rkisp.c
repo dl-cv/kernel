@@ -157,7 +157,6 @@ EXPORT_SYMBOL_GPL(rkisp_rx_err_grace_ms);
 
 #if IS_REACHABLE(CONFIG_VIDEO_IMX296)
 extern bool imx296_is_fast_trigger_active(void);
-extern bool imx296_consume_discard_frame(void);
 extern u32 imx296_get_default_bls_12bit(void);
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
@@ -174,16 +173,6 @@ bool rkisp_rx_single_shot_active(struct rkisp_device *dev)
 #endif
 #if IS_REACHABLE(CONFIG_VIDEO_AR0521)
 	if (ar0521_is_fast_trigger_active())
-		return true;
-#endif
-	return false;
-}
-
-bool rkisp_rx_consume_sensor_discard(struct rkisp_device *dev)
-{
-	(void)dev;
-#if IS_REACHABLE(CONFIG_VIDEO_IMX296)
-	if (imx296_is_fast_trigger_active() && imx296_consume_discard_frame())
 		return true;
 #endif
 	return false;
@@ -5536,26 +5525,41 @@ static void rkisp_dvbm_start_event(struct rkisp_device *dev)
 		rkisp_dvbm_event(dev, CIF_ISP_V_START);
 }
 
-static void rkisp_cif_input_frame_event(struct rkisp_device *dev, u32 event)
+static enum rk_camera_frame_action
+rkisp_cif_input_frame_event(struct rkisp_device *dev, u32 event)
 {
 	struct v4l2_subdev *input_sd;
 	u32 isp_state;
 	bool handled = false;
+	int ret = 0;
 
 	if (!(dev->isp_inp & INP_CIF) || IS_HDR_RDBK(dev->rd_mode))
-		return;
-	if (!(event & RK_CAMERA_FRAME_EVENTS))
-		return;
+		return RK_CAMERA_FRAME_DEFAULT;
 	isp_state = READ_ONCE(dev->isp_state);
 	if (!(isp_state & ISP_START) || (isp_state & ISP_STOP))
-		return;
+		return RK_CAMERA_FRAME_DEFAULT;
 
 	rcu_read_lock();
 	input_sd = rcu_dereference(dev->cif_input_sd);
 	if (input_sd)
-		v4l2_subdev_call(input_sd, core,
-				 interrupt_service_routine, event, &handled);
+		ret = v4l2_subdev_call(input_sd, core, interrupt_service_routine,
+				       event, &handled);
 	rcu_read_unlock();
+	if (!handled || ret < 0)
+		ret = RK_CAMERA_FRAME_DEFAULT;
+	if (IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_ISP_VERSION_V39) && dev->isp_ver == ISP_V39)
+		rkisp_mp_frame_event(dev, event, ret);
+	return ret;
+}
+
+static void rkisp_sensor_frame_start(struct rkisp_device *dev, bool error,
+				     enum rk_camera_frame_action action)
+{
+	/* A combined error/VS interrupt already notified the sensor once. */
+	if (!error)
+		rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_START);
+	else if (IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_ISP_VERSION_V39) && dev->isp_ver == ISP_V39)
+		rkisp_mp_frame_event(dev, RK_CAMERA_FRAME_START, action);
 }
 
 /****************  Interrupter Handler ****************/
@@ -5675,6 +5679,7 @@ void rkisp_isp_isr(unsigned int isp_mis,
 		ISP2X_3A_RAWHIST_CH1 | ISP2X_3A_RAWHIST_CH2 |
 		ISP2X_3A_RAWAF_SUM | ISP2X_3A_RAWAF_LUM |
 		ISP2X_3A_RAWAWB;
+	enum rk_camera_frame_action action = RK_CAMERA_FRAME_DEFAULT;
 	bool sof_event_later = false;
 	/* Simultaneous START and END have no provable order for this bridge. */
 	bool frame_irq_error = !!(isp_mis & (CIF_ISP_DATA_LOSS |
@@ -5713,7 +5718,7 @@ void rkisp_isp_isr(unsigned int isp_mis,
 		 "isp isr:0x%x, 0x%x\n", isp_mis, isp3a_mis);
 	dev->isp_isr_cnt++;
 	if (frame_irq_error)
-		rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_ERROR);
+		action = rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_ERROR);
 	/* start edge of v_sync */
 	if (isp_mis & CIF_ISP_V_START) {
 		if (dev->hw_dev->monitor.is_en) {
@@ -5768,8 +5773,7 @@ void rkisp_isp_isr(unsigned int isp_mis,
 			rkisp_stream_frame_start(dev, isp_mis);
 			if (dev->isp_ver == ISP_V39)
 				rkisp_sditf_sof(dev, isp_mis);
-			if (!frame_irq_error)
-				rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_START);
+			rkisp_sensor_frame_start(dev, frame_irq_error, action);
 			rkisp_rockit_frame_start(dev);
 		}
 vs_skip:
@@ -5807,7 +5811,9 @@ vs_skip:
 		}
 
 		if (isp_rx_mask)
-			rkisp_rx_guard_mark_err(dev, isp_rx_mask, true);
+			rkisp_rx_guard_mark_err_mode(dev, isp_rx_mask, true,
+						     dev->isp_ver != ISP_V39 ||
+						     action != RK_CAMERA_FRAME_DROP);
 
 		if (dev->isp_err_cnt++ > RKISP_CONTI_ERR_MAX) {
 			if (!(dev->isp_state & ISP_ERROR)) {
@@ -5945,8 +5951,7 @@ vs_skip:
 		rkisp_rockit_frame_start(dev);
 		if (dev->isp_ver == ISP_V39)
 			rkisp_sditf_sof(dev, isp_mis);
-		if (!frame_irq_error)
-			rkisp_cif_input_frame_event(dev, RK_CAMERA_FRAME_START);
+		rkisp_sensor_frame_start(dev, frame_irq_error, action);
 	}
 
 	if (isp_mis & ISP3X_OUT_FRM_QUARTER) {
