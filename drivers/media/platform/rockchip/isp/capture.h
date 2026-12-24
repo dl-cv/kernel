@@ -350,7 +350,6 @@ struct rkisp_capture_device {
 	spinlock_t early_done_lock;
 	struct hrtimer early_done_timer;
 	atomic_t early_done_pending;
-	u32 early_done_gen;
 	/* SOF ns of the frame for which early-done is armed (0 = none). */
 	u64 early_done_armed_sof_ns;
 	u64 early_done_target_sof_ns;

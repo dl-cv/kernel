@@ -327,7 +327,6 @@ struct rockchip_pwm_chip {
 	bool oneshot_done_skip_wait;
 	bool clk_enabled;
 	bool clk_disable_pending;
-	bool removing;
 	unsigned int oneshot_seq;
 	unsigned int oneshot_done_seq;
 	bool capture_en;
@@ -468,11 +467,6 @@ static int rockchip_pwm_get_state(struct pwm_chip *chip,
 
 	if (pc->main_version >= 4) {
 		mutex_lock(&pc->lock);
-		if (pc->removing) {
-			state->enabled = false;
-			mutex_unlock(&pc->lock);
-			return -ENODEV;
-		}
 		ret = clk_enable(pc->pclk);
 		if (ret) {
 			mutex_unlock(&pc->lock);
@@ -482,11 +476,6 @@ static int rockchip_pwm_get_state(struct pwm_chip *chip,
 		clk_disable(pc->pclk);
 		mutex_unlock(&pc->lock);
 		return 0;
-	}
-
-	if (READ_ONCE(pc->removing)) {
-		state->enabled = false;
-		return -ENODEV;
 	}
 
 	oneshot = READ_ONCE(pc->oneshot_en);
@@ -747,7 +736,7 @@ static irqreturn_t rockchip_pwm_irq_v4(int irq, void *data)
 		if (val & ONESHOT_END_INT) {
 			writel_relaxed(ONESHOT_END_INT, pc->base + INTSTS);
 			writel_relaxed(ONESHOT_END_INT_EN(false), pc->base + INT_EN);
-			if (READ_ONCE(pc->oneshot_en) && !pc->removing) {
+			if (READ_ONCE(pc->oneshot_en)) {
 				pc->oneshot_done_seq = pc->oneshot_seq;
 				pc->oneshot_done = true;
 				schedule_work(&pc->oneshot_end_work);
@@ -948,7 +937,7 @@ static void rockchip_pwm_v4_clk_disable_work(struct work_struct *work)
 	s64 rem_us;
 
 	mutex_lock(&pc->lock);
-	if (pc->removing || !pc->clk_disable_pending)
+	if (!pc->clk_disable_pending)
 		goto unlock;
 	rem_us = ktime_us_delta(pc->clk_off_deadline, ktime_get());
 	if (rem_us > 0) {
@@ -1048,9 +1037,6 @@ static int rockchip_pwm_apply_locked(struct pwm_chip *chip, struct pwm_device *p
 	bool enabled;
 	int ret = 0;
 
-	if (pc->main_version >= 4 && pc->removing)
-		return -ENODEV;
-
 	if (!pclk_was_held) {
 		ret = clk_enable(pc->pclk);
 		if (ret)
@@ -1112,7 +1098,7 @@ static void rockchip_pwm_oneshot_end_work(struct work_struct *work)
 
 	mutex_lock(&pc->lock);
 	spin_lock_irqsave(&pc->irq_lock, flags);
-	match = !pc->removing && READ_ONCE(pc->oneshot_en) &&
+	match = READ_ONCE(pc->oneshot_en) &&
 		pc->oneshot_done && pc->oneshot_done_seq == pc->oneshot_seq;
 	if (match)
 		pc->oneshot_done = false;
@@ -1260,28 +1246,16 @@ static int rockchip_pwm_capture(struct pwm_chip *chip, struct pwm_device *pwm,
 		return -EINVAL;
 	}
 
-	if (pc->main_version >= 4) {
-		mutex_lock(&pc->lock);
-		if (pc->removing) {
-			ret = -ENODEV;
-			goto out_unlock;
-		}
+	pwm_get_state(pwm, &curstate);
+	if (curstate.enabled) {
+		dev_err(chip->dev, "Failed to enable capture mode because PWM%d is busy\n",
+			pc->channel_id);
+		return -EBUSY;
 	}
 
 	ret = clk_enable(pc->pclk);
 	if (ret)
-		goto out_unlock;
-
-	if (pc->main_version >= 4)
-		rockchip_pwm_get_state_hw(chip, pwm, &curstate);
-	else
-		pwm_get_state(pwm, &curstate);
-	if (curstate.enabled) {
-		dev_err(chip->dev, "Failed to enable capture mode because PWM%d is busy\n",
-			pc->channel_id);
-		ret = -EBUSY;
-		goto err_disable_pclk;
-	}
+		return ret;
 
 	ret = pinctrl_select_state(pc->pinctrl, pc->active_state);
 	if (ret) {
@@ -1293,7 +1267,6 @@ static int rockchip_pwm_capture(struct pwm_chip *chip, struct pwm_device *pwm,
 	ret = pc->data->funcs.enable(chip, pwm, true);
 	if (ret) {
 		dev_err(chip->dev, "Failed to enable capture mode\n");
-		pc->data->funcs.set_capture(chip, pwm, false);
 		goto err_disable_pclk;
 	}
 
@@ -1313,9 +1286,6 @@ static int rockchip_pwm_capture(struct pwm_chip *chip, struct pwm_device *pwm,
 
 err_disable_pclk:
 	clk_disable(pc->pclk);
-out_unlock:
-	if (pc->main_version >= 4)
-		mutex_unlock(&pc->lock);
 
 	return ret;
 }
@@ -2296,19 +2266,10 @@ static int rockchip_pwm_debugfs_show(struct seq_file *s, void *data)
 	int i;
 	int ret = 0;
 
-	if (pc->main_version >= 4)
-		mutex_lock(&pc->lock);
-	if (READ_ONCE(pc->removing)) {
-		if (pc->main_version >= 4)
-			mutex_unlock(&pc->lock);
-		return -ENODEV;
-	}
-
-	ret = clk_enable(pc->pclk);
-	if (ret) {
-		if (pc->main_version >= 4)
-			mutex_unlock(&pc->lock);
-		return ret;
+	if (!pc->oneshot_en) {
+		ret = clk_enable(pc->pclk);
+		if (ret)
+			return ret;
 	}
 
 	if (pc->main_version >= 4) {
@@ -2331,9 +2292,8 @@ static int rockchip_pwm_debugfs_show(struct seq_file *s, void *data)
 		}
 	}
 
-	clk_disable(pc->pclk);
-	if (pc->main_version >= 4)
-		mutex_unlock(&pc->lock);
+	if (!pc->oneshot_en)
+		clk_disable(pc->pclk);
 
 	return ret;
 }
@@ -2510,10 +2470,6 @@ static int rockchip_pwm_get_channel_id(const char *name)
 	return name[len - 2] - '0';
 }
 
-#ifdef CONFIG_RC_CORE
-static int rockchip_pwm_remove(struct platform_device *pdev);
-#endif
-
 static int rockchip_pwm_probe(struct platform_device *pdev)
 {
 	const struct of_device_id *id;
@@ -2556,9 +2512,6 @@ static int rockchip_pwm_probe(struct platform_device *pdev)
 	if (count >= 2) {
 		pc->pclk = devm_clk_get(&pdev->dev, "pclk");
 		pc->clk_osc = devm_clk_get_optional(&pdev->dev, "osc");
-		if (IS_ERR(pc->clk_osc))
-			return dev_err_probe(&pdev->dev, PTR_ERR(pc->clk_osc),
-					     "Can't get OSC clk\n");
 	} else {
 		pc->pclk = pc->clk;
 	}
@@ -2699,10 +2652,8 @@ static int rockchip_pwm_probe(struct platform_device *pdev)
 		init_completion(&pc->ir_trans_completion);
 
 		rcdev = devm_rc_allocate_device(&pdev->dev, RC_DRIVER_IR_RAW_TX);
-		if (!rcdev) {
-			ret = -ENOMEM;
-			goto err_remove;
-		}
+		if (!rcdev)
+			goto err_pclk;
 
 		rcdev->priv = pc;
 		rcdev->driver_name = "rockchip-pwm-ir-tx";
@@ -2710,7 +2661,7 @@ static int rockchip_pwm_probe(struct platform_device *pdev)
 		rcdev->tx_ir = rockchip_pwm_ir_transmit;
 		ret = devm_rc_register_device(&pdev->dev, rcdev);
 		if (ret < 0)
-			goto err_remove;
+			goto err_pclk;
 	}
 #endif
 
@@ -2719,13 +2670,6 @@ static int rockchip_pwm_probe(struct platform_device *pdev)
 	clk_disable(pc->pclk);
 
 	return 0;
-
-#ifdef CONFIG_RC_CORE
-err_remove:
-	clk_disable(pc->pclk);
-	rockchip_pwm_remove(pdev);
-	return ret;
-#endif
 err_osc:
 	if (pc->wave_support)
 		clk_unprepare(pc->clk_osc);
@@ -2748,69 +2692,33 @@ static int rockchip_pwm_remove(struct platform_device *pdev)
 	struct pwm_state state;
 	u32 val;
 
-	unsigned long flags;
-
 	rockchip_pwm_debugfs_deinit(pc);
-
-	if (pc->main_version >= 4)
-		mutex_lock(&pc->lock);
-	spin_lock_irqsave(&pc->irq_lock, flags);
-	pc->removing = true;
-	spin_unlock_irqrestore(&pc->irq_lock, flags);
-	if (pc->main_version >= 4)
-		mutex_unlock(&pc->lock);
-
-	if (pc->main_version >= 4 && pc->irq > 0)
-		disable_irq(pc->irq);
 	cancel_work_sync(&pc->oneshot_end_work);
 	cancel_delayed_work_sync(&pc->clk_disable_work);
 
-	if (pc->main_version >= 4) {
-		bool was_oneshot;
-		int pclk_ret;
-
-		mutex_lock(&pc->lock);
-		was_oneshot = READ_ONCE(pc->oneshot_en);
-		pclk_ret = was_oneshot ? 0 : clk_enable(pc->pclk);
-		if (!pclk_ret) {
-			if (was_oneshot) {
-				u32 wait_us = 1500000U;
-
-				if (readl_poll_timeout(pc->base + pc->data->regs.enable,
-						       val, !(val & BIT(1)), 1000, wait_us))
-					dev_err(&pdev->dev, "Wait for oneshot to complete failed\n");
-			}
-			rockchip_pwm_v4_reset_continuous_locked(pc);
-			writel_relaxed(PWM_EN(false) | PWM_CLK_EN(false), pc->base + ENABLE);
-			/* Releases either the original oneshot ref or the temporary ref. */
-			clk_disable(pc->pclk);
-		}
-		if (was_oneshot)
-			WRITE_ONCE(pc->oneshot_en, false);
-		pc->clk_disable_pending = false;
-		if (pc->clk_enabled) {
-			clk_disable(pc->clk);
-			pc->clk_enabled = false;
-		}
-		mutex_unlock(&pc->lock);
-		cancel_delayed_work_sync(&pc->clk_disable_work);
-	} else {
-		pwm_get_state(&pc->chip.pwms[0], &state);
-		if (state.enabled) {
-			if (pc->oneshot_en) {
-				if (readl_poll_timeout(pc->base + pc->data->regs.ctrl,
-						       val, !(val & PWM_ENABLE), 1000, 10 * 1000))
-					dev_err(&pdev->dev, "Wait for oneshot to complete failed\n");
-			} else {
-				state.enabled = false;
-				pwm_apply_state(&pc->chip.pwms[0], &state);
-			}
+	/*
+	 * For oneshot mode, it is needed to wait for bit PWM_ENABLE
+	 * to 0, which is automatic if all periods have been sent.
+	 */
+	pwm_get_state(&pc->chip.pwms[0], &state);
+	if (state.enabled) {
+		if (pc->oneshot_en) {
+			if (readl_poll_timeout(pc->base + pc->data->regs.ctrl,
+					       val, !(val & PWM_ENABLE), 1000, 10 * 1000))
+				dev_err(&pdev->dev, "Wait for oneshot to complete failed\n");
+		} else {
+			state.enabled = false;
+			pwm_apply_state(&pc->chip.pwms[0], &state);
 		}
 	}
 
-	if (READ_ONCE(pc->oneshot_en)) {
-		WRITE_ONCE(pc->oneshot_en, false);
+	pwmchip_remove(&pc->chip);
+
+	if (pc->oneshot_en)
 		clk_disable(pc->pclk);
+	if (pc->clk_enabled) {
+		clk_disable(pc->clk);
+		pc->clk_enabled = false;
 	}
 	clk_unprepare(pc->clk_osc);
 	clk_unprepare(pc->pclk);

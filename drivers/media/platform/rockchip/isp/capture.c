@@ -685,40 +685,35 @@ static void rkisp_early_done_cache_mi_sizes(struct rkisp_device *dev)
  * 0, every FT frame ceiling-misses and forces completion onto the next XTRIG
  * (N-1 phase).
  */
-static bool rkisp_early_done_mi_finished(struct rkisp_device *dev,
-					 u32 *saw_y_out, u32 *saw_cb_out)
+static bool rkisp_early_done_mi_finished(struct rkisp_device *dev)
 {
 	struct rkisp_capture_device *cap_dev = &dev->cap_dev;
 	u32 y_need = READ_ONCE(cap_dev->early_done_mi_y_size);
 	u32 cb_need = READ_ONCE(cap_dev->early_done_mi_cb_size);
 	u32 y_base = READ_ONCE(cap_dev->early_done_mi_y_base);
 	u32 cb_base = READ_ONCE(cap_dev->early_done_mi_cb_base);
-	u32 saw_y = READ_ONCE(cap_dev->early_done_mi_saw_y);
-	u32 saw_cb = READ_ONCE(cap_dev->early_done_mi_saw_cb);
 	u32 y_offs = 0, cb_offs = 0;
 	bool y_full = true, cb_full = true;
 
-	*saw_y_out = saw_y;
-	*saw_cb_out = saw_cb;
 	if (!y_need && !cb_need)
 		return false;
 
 	if (y_need) {
 		y_offs = rkisp_early_done_read_y_offs(dev);
 		if (y_offs < y_need || y_offs < y_base || y_offs == 0)
-			saw_y = 1;
-		y_full = saw_y && (y_offs >= y_need);
+			WRITE_ONCE(cap_dev->early_done_mi_saw_y, 1);
+		y_full = READ_ONCE(cap_dev->early_done_mi_saw_y) &&
+			 (y_offs >= y_need);
 	}
 
 	if (cb_need) {
 		cb_offs = rkisp_early_done_read_cb_offs(dev);
 		if (cb_offs < cb_need || cb_offs < cb_base || cb_offs == 0)
-			saw_cb = 1;
-		cb_full = saw_cb && (cb_offs >= cb_need);
+			WRITE_ONCE(cap_dev->early_done_mi_saw_cb, 1);
+		cb_full = READ_ONCE(cap_dev->early_done_mi_saw_cb) &&
+			  (cb_offs >= cb_need);
 	}
 
-	*saw_y_out = saw_y;
-	*saw_cb_out = saw_cb;
 	return y_full && cb_full;
 }
 
@@ -789,27 +784,20 @@ static enum hrtimer_restart rkisp_early_done_timer(struct hrtimer *timer)
 		container_of(timer, struct rkisp_capture_device, early_done_timer);
 	struct rkisp_device *dev = cap_dev->ispdev;
 	unsigned long flags;
-	u64 armed_sof;
-	u32 gen;
-	u64 cur_sof;
-	u64 deadline;
-	u64 now;
+	u64 armed_sof, cur_sof, deadline, now;
 	u32 poll_us = READ_ONCE(cap_dev->early_done_poll_us);
 	u32 post_us;
 
 	spin_lock_irqsave(&cap_dev->early_done_lock, flags);
 	if (hrtimer_is_queued(timer)) {
-		/* Stale callback after cancel + re-arm of a newer frame. */
 		spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 		return HRTIMER_NORESTART;
 	}
 	armed_sof = cap_dev->early_done_armed_sof_ns;
-	gen = cap_dev->early_done_gen;
 	cur_sof = dev->isp_sdev.frm_timestamp;
 	deadline = rkisp_early_done_load_deadline(cap_dev);
 	now = ktime_get_ns();
 	if (!armed_sof || (cur_sof && armed_sof != cur_sof)) {
-		/* Stale arm or cancelled by FRAME_IRQ — stop without restarting. */
 		cap_dev->early_done_armed_sof_ns = 0;
 		cap_dev->early_done_mi_ready = 0;
 		atomic_set(&cap_dev->early_done_pending, 0);
@@ -819,128 +807,79 @@ static enum hrtimer_restart rkisp_early_done_timer(struct hrtimer *timer)
 	spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 
 	if (!READ_ONCE(cap_dev->early_done_mi_ready)) {
-		u32 saw_y = 0, saw_cb = 0;
+		bool force = false;
 
-		if (rkisp_early_done_mi_finished(dev, &saw_y, &saw_cb)) {
-			spin_lock_irqsave(&cap_dev->early_done_lock, flags);
-			if (cap_dev->early_done_gen != gen ||
-			    cap_dev->early_done_armed_sof_ns != armed_sof) {
-				spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-				return HRTIMER_NORESTART;
-			}
-			cap_dev->early_done_mi_saw_y = saw_y;
-			cap_dev->early_done_mi_saw_cb = saw_cb;
-			cap_dev->early_done_mi_ready = 1;
+		if (rkisp_early_done_mi_finished(dev)) {
 			post_us = rkisp_early_done_post_hold_us(cap_dev, false);
-			if (post_us) {
-				hrtimer_forward_now(timer,
-					ns_to_ktime((u64)post_us * NSEC_PER_USEC));
-				spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-				return HRTIMER_RESTART;
-			}
-			spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-			/* fall through to complete */
 		} else if (!deadline || now < deadline) {
 			if (!poll_us)
 				poll_us = 50;
 			spin_lock_irqsave(&cap_dev->early_done_lock, flags);
-			if (cap_dev->early_done_gen != gen ||
-			    cap_dev->early_done_armed_sof_ns != armed_sof) {
+			if (cap_dev->early_done_armed_sof_ns != armed_sof) {
 				spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 				return HRTIMER_NORESTART;
 			}
-			if (saw_y)
-				cap_dev->early_done_mi_saw_y = saw_y;
-			if (saw_cb)
-				cap_dev->early_done_mi_saw_cb = saw_cb;
 			hrtimer_forward_now(timer,
 				ns_to_ktime((u64)poll_us * NSEC_PER_USEC));
 			spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 			return HRTIMER_RESTART;
 		} else {
-			/*
-			 * Ceiling without verified MI. On V39+IMX296 FT the
-			 * MI OFFS_CNT_* views often stay 0 for the whole open
-			 * frame (see y_shd/y_st logs), so the live-ramp check
-			 * can never succeed. Abandoning to MI FE then waits
-			 * for the *next* XTRIG to close the MIPI frame →
-			 * published content is always one shot behind (N-1).
-			 *
-			 * Residual ceiling already covers remaining lines
-			 * after wait_line; fall through the post-MI hold so
-			 * last NV12 chroma can land, then complete. This is
-			 * safer than green-band force-at-wait_line and fixes
-			 * the N-1 phase lock.
-			 */
+			force = true;
 			WRITE_ONCE(cap_dev->early_done_diag_ceiling,
 				   READ_ONCE(cap_dev->early_done_diag_ceiling) + 1);
-			{
-				u32 yo = 0, co = 0;
-				u32 y_shd, y_st, cb_shd, cb_st;
-
-				rkisp_early_done_sample_offs(dev, &yo, &co);
-				y_shd = rkisp_read(dev, CIF_MI_MP_Y_OFFS_CNT_SHD, true);
-				y_st = rkisp_read(dev, CIF_MI_MP_Y_OFFS_CNT_START, true);
-				cb_shd = rkisp_read(dev, CIF_MI_MP_CB_OFFS_CNT_SHD, true);
-				cb_st = rkisp_read(dev, CIF_MI_MP_CB_OFFS_CNT_START, true);
-				rkisp_n1trace_info(&dev->v4l2_dev,
-					  "n1trace early ceiling-force sof=%llu cnt=%u y=%u/%u base=%u saw=%u cb=%u/%u base=%u saw=%u y_shd=%u y_st=%u cb_shd=%u cb_st=%u t_ns=%llu\n",
-					  armed_sof,
-					  READ_ONCE(cap_dev->early_done_diag_ceiling),
-					  yo, READ_ONCE(cap_dev->early_done_mi_y_size),
-					  READ_ONCE(cap_dev->early_done_mi_y_base),
-					  READ_ONCE(cap_dev->early_done_mi_saw_y),
-					  co, READ_ONCE(cap_dev->early_done_mi_cb_size),
-					  READ_ONCE(cap_dev->early_done_mi_cb_base),
-					  READ_ONCE(cap_dev->early_done_mi_saw_cb),
-					  y_shd, y_st, cb_shd, cb_st,
-					  ktime_get_ns());
-			}
-			spin_lock_irqsave(&cap_dev->early_done_lock, flags);
-			if (cap_dev->early_done_gen != gen ||
-			    cap_dev->early_done_armed_sof_ns != armed_sof) {
-				spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-				return HRTIMER_NORESTART;
-			}
-			cap_dev->early_done_mi_ready = 1;
 			post_us = rkisp_early_done_post_hold_us(cap_dev, true);
-			if (post_us) {
-				hrtimer_forward_now(timer,
-					ns_to_ktime((u64)post_us * NSEC_PER_USEC));
-				spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-				return HRTIMER_RESTART;
-			}
+		}
+
+		spin_lock_irqsave(&cap_dev->early_done_lock, flags);
+		if (cap_dev->early_done_armed_sof_ns != armed_sof) {
 			spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-			/* fall through to complete */
+			return HRTIMER_NORESTART;
+		}
+		cap_dev->early_done_mi_ready = 1;
+		if (post_us) {
+			hrtimer_forward_now(timer,
+				ns_to_ktime((u64)post_us * NSEC_PER_USEC));
+			spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
+			return HRTIMER_RESTART;
+		}
+		spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
+		if (force) {
+			u32 yo = 0, co = 0;
+			u32 y_shd, y_st, cb_shd, cb_st;
+
+			rkisp_early_done_sample_offs(dev, &yo, &co);
+			y_shd = rkisp_read(dev, CIF_MI_MP_Y_OFFS_CNT_SHD, true);
+			y_st = rkisp_read(dev, CIF_MI_MP_Y_OFFS_CNT_START, true);
+			cb_shd = rkisp_read(dev, CIF_MI_MP_CB_OFFS_CNT_SHD, true);
+			cb_st = rkisp_read(dev, CIF_MI_MP_CB_OFFS_CNT_START, true);
+			rkisp_n1trace_info(&dev->v4l2_dev,
+				"n1trace early ceiling-force sof=%llu cnt=%u y=%u/%u base=%u saw=%u cb=%u/%u base=%u saw=%u y_shd=%u y_st=%u cb_shd=%u cb_st=%u t_ns=%llu\n",
+				armed_sof,
+				READ_ONCE(cap_dev->early_done_diag_ceiling),
+				yo, READ_ONCE(cap_dev->early_done_mi_y_size),
+				READ_ONCE(cap_dev->early_done_mi_y_base),
+				READ_ONCE(cap_dev->early_done_mi_saw_y),
+				co, READ_ONCE(cap_dev->early_done_mi_cb_size),
+				READ_ONCE(cap_dev->early_done_mi_cb_base),
+				READ_ONCE(cap_dev->early_done_mi_saw_cb),
+				y_shd, y_st, cb_shd, cb_st,
+				ktime_get_ns());
 		}
 	}
 
 	spin_lock_irqsave(&cap_dev->early_done_lock, flags);
-	if (cap_dev->early_done_gen != gen ||
-	    cap_dev->early_done_armed_sof_ns != armed_sof) {
-		spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
-		return HRTIMER_NORESTART;
-	}
-	/* Re-check current SOF right before publishing to avoid stale complete. */
 	cur_sof = dev->isp_sdev.frm_timestamp;
-	if (cur_sof && cur_sof != armed_sof) {
-		cap_dev->early_done_gen++;
-		cap_dev->early_done_armed_sof_ns = 0;
-		cap_dev->early_done_mi_ready = 0;
-		rkisp_early_done_store_deadline(cap_dev, 0);
-		atomic_set(&cap_dev->early_done_pending, 0);
+	if (cap_dev->early_done_armed_sof_ns != armed_sof ||
+	    (cur_sof && cur_sof != armed_sof)) {
+		if (cap_dev->early_done_armed_sof_ns == armed_sof)
+			rkisp_early_done_clear_state(dev);
 		spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 		return HRTIMER_NORESTART;
 	}
-	/* MI ready + post-MI hold elapsed (or post_us was 0). */
 	if (READ_ONCE(cap_dev->early_done_warmup_left))
 		WRITE_ONCE(cap_dev->early_done_warmup_left,
 			   READ_ONCE(cap_dev->early_done_warmup_left) - 1);
-	cap_dev->early_done_gen++;
-	cap_dev->early_done_armed_sof_ns = 0;
-	cap_dev->early_done_mi_ready = 0;
-	rkisp_early_done_store_deadline(cap_dev, 0);
-	atomic_set(&cap_dev->early_done_pending, 0);
+	rkisp_early_done_clear_state(dev);
 	spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 
 	WRITE_ONCE(cap_dev->early_done_diag_complete,
@@ -996,7 +935,6 @@ void rkisp_stream_buf_done_early_drain(struct rkisp_device *dev,
 			return;
 		}
 		atomic_set(&cap_dev->early_done_pending, 1);
-		cap_dev->early_done_gen++;
 		rkisp_early_done_cache_mi_sizes(dev);
 		cap_dev->early_done_armed_sof_ns = sof_ns;
 		if (!ceiling_us)
@@ -1059,7 +997,6 @@ void rkisp_stream_cancel_early_done_for_sof(struct rkisp_device *dev, u64 sof_ns
 		spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
 		return;
 	}
-	cap_dev->early_done_gen++;
 	rkisp_early_done_clear_state(dev);
 	hrtimer_try_to_cancel(&cap_dev->early_done_timer);
 	spin_unlock_irqrestore(&cap_dev->early_done_lock, flags);
@@ -1071,7 +1008,6 @@ void rkisp_stream_cancel_early_done(struct rkisp_device *dev)
 	unsigned long flags;
 
 	spin_lock_irqsave(&cap_dev->early_done_lock, flags);
-	cap_dev->early_done_gen++;
 	cap_dev->early_done_irq_done_sof_ns = 0;
 	rkisp_early_done_clear_state(dev);
 	if (in_interrupt())
