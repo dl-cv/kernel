@@ -29,6 +29,22 @@
  *----------------------------------------------------------*/
 #include "dlcvcam-rk3576-core.dtsi"
 
+/* Reserve UART0 M0 for application traffic, including during kernel boot. */
+&chosen {
+	/delete-property/ stdout-path;
+	bootargs = "console=tty0 root=PARTUUID=614e0000-0000 rw rootwait rcupdate.rcu_expedited=1 rcu_nocbs=all";
+};
+
+&fiq_debugger {
+	status = "disabled";
+};
+
+&uart0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart0m0_xfer>;
+	status = "okay";
+};
+
 /* TF card slot and related power/detect circuits are removed. */
 &vcc_3v3_sdcard {
 	status = "disabled";

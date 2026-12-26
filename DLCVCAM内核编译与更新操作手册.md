@@ -320,3 +320,15 @@ dmesg | grep -i "vop\|dp\|hdmi\|drm"
 # 查看 USB-C / DP 状态
 dmesg | grep -i "typec\|fusb302\|dp_alt"
 ```
+
+## DLCVCAM UART0 应用通信配置
+
+DLCVCAM 板级设备树关闭 `fiq_debugger`，启用 UART0 M0：TX 为 GPIO0_D4，
+RX 为 GPIO0_D5，串口别名为 `serial0`。选择 `console=tty0`，保留本地控制台、
+内核日志和 pstore，不配置 UART0 earlycon，也不让 Linux 自动选择串口控制台。
+通用 `rk3576-linux.dtsi` 保持不变，不影响其他板型。
+
+要从上电起释放 UART0，还必须配套静默 Loader/U-Boot 和取消串口登录的 rootfs，
+通过 SDK 完整固件交付；单独刷 boot.img 或旧内核 wheel 不满足全启动链要求。
+Debian 镜像提供手动运行的 `uart0-led-test`，协议与维护步骤见 Debian 仓库 readme。
+软件构建不能替代真实上电抓取、电气测量与对端收发验收。
